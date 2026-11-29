@@ -186,6 +186,14 @@ static inline bool fp_scene_limiter_input_recent(u64 now_ns, u64 last_input_ns,
 #define FP_SCENE_FEEDBACK_SAMPLE_MIN_NS 5000000ULL
 #define FP_SCENE_FEEDBACK_SAMPLE_MAX_NS 250000000ULL
 
+/* Opting in to safe feedback must not silently select the unguarded PMU
+ * limiter when the source is inactive, unverifiable, or still booting.
+ */
+static inline bool fp_scene_legacy_feedback_allowed(bool safe_feedback_requested)
+{
+	return !safe_feedback_requested;
+}
+
 static inline bool fp_scene_feedback_eligible(bool fresh, bool valid, bool off,
 					      bool game, bool inactive, u64 boottime)
 {

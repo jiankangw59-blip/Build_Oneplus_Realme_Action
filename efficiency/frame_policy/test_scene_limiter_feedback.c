@@ -279,6 +279,8 @@ static void test_feedback_safety(void)
 	const u32 minimum = 384000, maximum = 2400000;
 	u32 cap;
 
+	assert(fp_scene_legacy_feedback_allowed(false));
+	assert(!fp_scene_legacy_feedback_allowed(true));
 	assert(!fp_scene_feedback_eligible(false, true, false, false, false, ready));
 	assert(!fp_scene_feedback_eligible(true, false, false, false, false, ready));
 	assert(!fp_scene_feedback_eligible(true, true, false, false, false, ready - 1));

@@ -838,9 +838,11 @@ static void frame_test_scene_native_additive_and_physical_gesture(struct kunit *
 	table->abi = FP_SCENE_ABI; table->cpu_count = 1; table->profile_count = 1;
 	table->profiles[0].flags = FP_SCENE_ENABLED;
 	table->profiles[0].cpus[0].limits = (struct fp_limits){500000, 3000000};
-	/* Legacy margins are deliberately empty. Only the native typed path can
-	 * start PMUs and issue the tested dynamic QoS request.
+	/* A shipped profile can contain both tables. Even with a legacy margin,
+	 * boot grace and missing source authorization must keep static bounds.
 	 */
+	table->profiles[0].cpus[0].margin_count = 1;
+	table->profiles[0].cpus[0].margins[0].percent = 100;
 	scene_table_epoch++;
 	configuration.cpu_count = 1;
 	configuration.cpus[0].cpu = 0;
