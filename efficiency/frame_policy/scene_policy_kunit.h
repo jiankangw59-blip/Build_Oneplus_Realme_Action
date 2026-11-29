@@ -772,11 +772,11 @@ static void frame_test_scene_input_inactive_and_epoch(struct kunit *test)
 }
 
 static u32 fp_test_scene_demand = 850000;
+static u32 fp_test_scene_other_demand;
 
 static bool fp_test_scene_sample(unsigned int cpu, u32 *khz)
 {
-	/* CPU0 would force a 3GHz cap if the production exclusion filter failed. */
-	*khz = !cpu ? 4000000 : cpu == 1 ? fp_test_scene_demand : 0;
+	*khz = !cpu ? fp_test_scene_other_demand : cpu == 1 ? fp_test_scene_demand : 0;
 	return true;
 }
 
@@ -800,6 +800,12 @@ static void fp_test_mt_replace_during_handoff(void)
 	input_sync(fp_test_activity_input);
 }
 
+static void fp_test_publish_scene(const char *package, u64 epoch)
+{
+	frame_policy_scene_context(package, false, false, epoch,
+			scene_feedback_boottime() + FP_SCENE_FEEDBACK_SOURCE_LEASE_NS);
+}
+
 static void frame_test_scene_native_additive_and_physical_gesture(struct kunit *test)
 {
 	struct fp_scene_aux_cpu metadata = {
@@ -816,6 +822,8 @@ static void frame_test_scene_native_additive_and_physical_gesture(struct kunit *
 		.gesture_enabled = true, .gesture_duration_ms = 700,
 	};
 	struct sab_status activity;
+	struct fp_pmu *unchanged_pmus;
+	u64 prior_generation, source_deadline, prior_source_expirations;
 	u64 before, epoch, deadline;
 	int error;
 
@@ -858,10 +866,50 @@ static void frame_test_scene_native_additive_and_physical_gesture(struct kunit *
 	}
 	test_scene_cpu_sample = fp_test_scene_sample;
 	fp_test_scene_demand = 850000;
+	fp_test_scene_other_demand = 0;
+	test_scene_cur_khz = 3000000;
 	configured = true;
+	test_scene_boottime = FP_SCENE_FEEDBACK_BOOT_NS - 1;
+	fp_test_publish_scene("frame.policy.kunit.native", 399);
+	flush_work(&control_work);
+	KUNIT_EXPECT_TRUE(test, scene_active);
+	KUNIT_EXPECT_PTR_EQ(test, pmus, NULL);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&fp_test_policy->constraints, FREQ_QOS_MAX), 3000000);
+	test_scene_boottime = FP_SCENE_FEEDBACK_BOOT_NS;
 	frame_policy_scene_full("frame.policy.kunit.native", false, false, 400);
 	flush_work(&control_work);
+	KUNIT_EXPECT_TRUE(test, scene_active);
+	KUNIT_EXPECT_PTR_EQ(test, pmus, NULL); /* old writer cannot authorize feedback */
+	fp_test_publish_scene("frame.policy.kunit.native", 400);
+	flush_work(&control_work);
 	KUNIT_ASSERT_EQ(test, last_error, 0);
+	KUNIT_ASSERT_NOT_NULL(test, pmus);
+	unchanged_pmus = pmus;
+	prior_generation = generation;
+	epoch = scene_activity_epoch;
+	source_deadline = pending_scene.feedback_deadline;
+	test_scene_boottime += 1000000000ULL;
+	fp_test_publish_scene("frame.policy.kunit.native", 400);
+	flush_work(&scene_source_expiry);
+	flush_work(&control_work);
+	KUNIT_EXPECT_PTR_EQ(test, pmus, unchanged_pmus);
+	KUNIT_EXPECT_EQ(test, generation, prior_generation);
+	KUNIT_EXPECT_EQ(test, scene_activity_epoch, epoch);
+	KUNIT_EXPECT_GT(test, pending_scene.feedback_deadline, source_deadline);
+	KUNIT_EXPECT_TRUE(test, hrtimer_active(&scene_source_timer));
+	prior_source_expirations = scene_feedback_source_expirations;
+	test_scene_boottime = pending_scene.feedback_deadline;
+	hrtimer_cancel(&scene_source_timer);
+	queue_work(policy_wq, &scene_source_expiry);
+	flush_work(&scene_source_expiry);
+	flush_work(&control_work);
+	KUNIT_EXPECT_EQ(test, scene_feedback_source_expirations, prior_source_expirations + 1);
+	KUNIT_EXPECT_EQ(test, scene_activity_epoch, epoch);
+	KUNIT_EXPECT_PTR_EQ(test, pmus, NULL);
+	KUNIT_EXPECT_TRUE(test, scene_active);
+	KUNIT_EXPECT_EQ(test, cpu_ceilings[0], (u32)3000000);
+	fp_test_publish_scene("frame.policy.kunit.native", 400);
+	flush_work(&control_work);
 	KUNIT_ASSERT_NOT_NULL(test, pmus);
 	scene_activity_backend_status(&activity);
 	KUNIT_ASSERT_TRUE(test, activity.registered);
@@ -870,13 +918,46 @@ static void frame_test_scene_native_additive_and_physical_gesture(struct kunit *
 	before = scene_native_samples;
 	apply_scene(&scene_work);
 	KUNIT_EXPECT_GT(test, scene_native_samples, before);
-	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&fp_test_policy->constraints, FREQ_QOS_MAX), 1000000);
-	/* Native 1,002,000+100,000 ->1.5GHz OPP. The old percent path would
-	 * produce 1,503,000 and snap to2GHz, so this is a negative control.
-	 */
-	fp_test_scene_demand = 1002000;
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&fp_test_policy->constraints, FREQ_QOS_MAX), 2000000);
+	KUNIT_EXPECT_TRUE(test, hrtimer_active(&scene_cap_timer));
+	hrtimer_cancel(&scene_cap_timer);
+	expire_scene_cap(&scene_cap_expiry); /* Old work arriving before a live cap deadline. */
+	KUNIT_EXPECT_TRUE(test, hrtimer_active(&scene_cap_timer));
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&fp_test_policy->constraints, FREQ_QOS_MAX), 2000000);
+	/* A busy excluded CPU still defeats a policy-wide reduction. */
+	fp_test_scene_other_demand = 2700000;
 	apply_scene(&scene_work);
-	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&fp_test_policy->constraints, FREQ_QOS_MAX), 1500000);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&fp_test_policy->constraints, FREQ_QOS_MAX), 3000000);
+	fp_test_scene_other_demand = 0;
+	apply_scene(&scene_work);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&fp_test_policy->constraints, FREQ_QOS_MAX), 2000000);
+	test_scene_pressure = true;
+	apply_scene(&scene_work);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&fp_test_policy->constraints, FREQ_QOS_MAX), 3000000);
+	test_scene_pressure = false;
+	apply_scene(&scene_work);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&fp_test_policy->constraints, FREQ_QOS_MAX), 2000000);
+	WRITE_ONCE(pmus[0].contention_at, ktime_get_ns());
+	apply_scene(&scene_work);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&fp_test_policy->constraints, FREQ_QOS_MAX), 3000000);
+	WRITE_ONCE(pmus[0].contention_at, 0);
+	apply_scene(&scene_work);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&fp_test_policy->constraints, FREQ_QOS_MAX), 2000000);
+	fp_test_scene_demand = 1002000;
+	test_scene_cur_khz = 1000000;
+	apply_scene(&scene_work);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&fp_test_policy->constraints, FREQ_QOS_MAX), 3000000);
+	test_scene_cur_khz = 3000000;
+	apply_scene(&scene_work);
+	hrtimer_cancel(&scene_cap_timer);
+	cancel_work_sync(&scene_cap_expiry);
+	mutex_lock(&config_lock);
+	scene_cap_deadline = scene_feedback_boottime();
+	mutex_unlock(&config_lock);
+	expire_scene_cap(&scene_cap_expiry);
+	KUNIT_EXPECT_EQ(test, scene_capped_policies, 0);
+	KUNIT_EXPECT_EQ(test, freq_qos_read_value(&fp_test_policy->constraints, FREQ_QOS_MAX), 3000000);
+	KUNIT_EXPECT_FALSE(test, hrtimer_active(&scene_cap_timer));
 	fp_test_mt_contact(false, 0, 0);
 	fp_test_mt_contact(true, 10, 400);
 	/* A release/replacement in one report still looks like one contact. */
@@ -891,8 +972,8 @@ static void frame_test_scene_native_additive_and_physical_gesture(struct kunit *
 	fp_test_mt_contact(true, 10, 410);
 	epoch = scene_activity_epoch;
 	mutex_lock(&config_lock);
-	frame_policy_scene_full("frame.policy.kunit.native.next", false, false, 401);
-	frame_policy_scene_full("frame.policy.kunit.native.coalesced", false, false, 402);
+	fp_test_publish_scene("frame.policy.kunit.native.next", 401);
+	fp_test_publish_scene("frame.policy.kunit.native.coalesced", 402);
 	mutex_unlock(&config_lock);
 	flush_work(&control_work);
 	KUNIT_ASSERT_EQ(test, scene_activity_epoch, epoch + 2);
@@ -913,7 +994,7 @@ static void frame_test_scene_native_additive_and_physical_gesture(struct kunit *
 	deadline = events.next_deadline_ns;
 	epoch = scene_activity_epoch;
 	mutex_lock(&config_lock);
-	frame_policy_scene_full("frame.policy.kunit.native.last", false, false, 403);
+	fp_test_publish_scene("frame.policy.kunit.native.last", 403);
 	/* Reproduce the end of a control round overtaken by a normal foreground. */
 	reconcile_scene_activity();
 	scene_activity_backend_feedback(epoch, ktime_get_ns(), &events);
@@ -953,8 +1034,12 @@ static void frame_test_scene_native_additive_and_physical_gesture(struct kunit *
 	flush_work(&scene_work);
 	KUNIT_EXPECT_TRUE(test, scene_inactive);
 	KUNIT_EXPECT_EQ(test, scene_activity_epoch, epoch);
-	KUNIT_EXPECT_EQ(test, scene_feedback_at, deadline);
-	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&scene_feedback_deadline));
+	KUNIT_EXPECT_PTR_EQ(test, pmus, NULL);
+	KUNIT_EXPECT_FALSE(test, scene_feedback_sampling);
+	KUNIT_EXPECT_EQ(test, scene_capped_policies, 0U);
+	KUNIT_EXPECT_EQ(test, scene_feedback_at, 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&scene_feedback_deadline));
+	KUNIT_EXPECT_FALSE(test, hrtimer_active(&scene_cap_timer));
 	scene_activity_backend_feedback(scene_activity_epoch, deadline, &events);
 	KUNIT_EXPECT_FALSE(test, events.gesture_active);
 	/* A different finger begins and crosses the threshold while the
@@ -962,7 +1047,7 @@ static void frame_test_scene_native_additive_and_physical_gesture(struct kunit *
 	 */
 	fp_test_mt_contact(true, 540, 500);
 	scene_activity_backend_test_configure_hook(fp_test_mt_replace_during_handoff);
-	frame_policy_scene_full("frame.policy.kunit.native.paused", false, false, 404);
+	fp_test_publish_scene("frame.policy.kunit.native.paused", 404);
 	flush_work(&control_work);
 	scene_activity_backend_test_configure_hook(NULL);
 	scene_activity_backend_feedback(scene_activity_epoch, ktime_get_ns(), &events);
@@ -990,7 +1075,7 @@ static void frame_test_scene_native_additive_and_physical_gesture(struct kunit *
 	KUNIT_ASSERT_TRUE(test, events.gesture_active);
 	mutex_lock(&config_lock);
 	frame_policy_scene_full("frame.policy.kunit.native.off", true, false, 405);
-	frame_policy_scene_full("frame.policy.kunit.native.resume", false, false, 406);
+	fp_test_publish_scene("frame.policy.kunit.native.resume", 406);
 	mutex_unlock(&config_lock);
 	flush_work(&control_work);
 	scene_activity_backend_feedback(scene_activity_epoch, ktime_get_ns(), &events);
@@ -1007,7 +1092,7 @@ static void frame_test_scene_native_additive_and_physical_gesture(struct kunit *
 	KUNIT_ASSERT_TRUE(test, events.gesture_active);
 	mutex_lock(&config_lock);
 	frame_policy_scene_full("frame.policy.kunit.native-game", false, true, 407);
-	frame_policy_scene_full("frame.policy.kunit.native.resume", false, false, 408);
+	fp_test_publish_scene("frame.policy.kunit.native.resume", 408);
 	mutex_unlock(&config_lock);
 	flush_work(&control_work);
 	scene_activity_backend_feedback(scene_activity_epoch, ktime_get_ns(), &events);
@@ -1024,6 +1109,7 @@ static void frame_test_scene_native_additive_and_physical_gesture(struct kunit *
 	KUNIT_EXPECT_FALSE(test, game_active);
 	KUNIT_EXPECT_PTR_EQ(test, pmus, NULL);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&scene_feedback_deadline));
+	KUNIT_EXPECT_FALSE(test, hrtimer_active(&scene_cap_timer));
 	scene_activity_backend_feedback(scene_activity_epoch, ktime_get_ns(), &events);
 	KUNIT_EXPECT_FALSE(test, events.gesture_active);
 	frame_policy_scene_full("frame.policy.kunit.native-game", false, true, 410);
@@ -1032,6 +1118,7 @@ static void frame_test_scene_native_additive_and_physical_gesture(struct kunit *
 	KUNIT_EXPECT_TRUE(test, configured);
 	KUNIT_EXPECT_PTR_EQ(test, pmus, NULL);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&scene_feedback_deadline));
+	KUNIT_EXPECT_FALSE(test, hrtimer_active(&scene_cap_timer));
 	scene_activity_backend_status(&activity);
 	KUNIT_EXPECT_FALSE(test, activity.registered);
 	KUNIT_EXPECT_EQ(test, values[FP_AUX_KNOB_UP_RATE].value, 41);

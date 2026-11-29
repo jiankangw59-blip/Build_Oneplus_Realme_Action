@@ -1009,9 +1009,11 @@ jobs:
           set -euo pipefail
           test "${{ inputs.enable_thread_affinity }}" = true
           test "$DEVICES_NAME:$KERNEL_VERSION:$KERNEL_SOURCE_REF" = "oneplus_ace_6:6.6.118:65b954a773b183a9999b06bb1b2f921f12eaaf11"
-          cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
-            efficiency/frame_policy/test_control.c -o "$RUNNER_TEMP/frame-control-test"
-          "$RUNNER_TEMP/frame-control-test"
+          for test in test_control test_fas_control test_scene_limiter_feedback; do
+            cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
+              "efficiency/frame_policy/$test.c" -o "$RUNNER_TEMP/$test"
+            "$RUNNER_TEMP/$test"
+          done
           python3 efficiency/frame_policy/install_builtin.py --kernel kernel_workspace/common
 
       - name: 🔧 Set Kernel name (设置内核名称)

@@ -20,6 +20,8 @@ on:
       - efficiency/thread_affinity/adaptive_watch.c
       - efficiency/thread_affinity/adaptive_watch.h
       - efficiency/thread_affinity/scene_context_wire.h
+      - efficiency/thread_affinity/scene_provenance.h
+      - efficiency/thread_affinity/test_scene_provenance.c
   workflow_dispatch:
 
 permissions:
@@ -72,6 +74,11 @@ jobs:
       - name: Build the existing thread affinity watcher client
         run: |
           set -euo pipefail
+          for test in test_scene_context test_scene_provenance; do
+            cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
+              "efficiency/thread_affinity/$test.c" -o "$RUNNER_TEMP/$test"
+            "$RUNNER_TEMP/$test"
+          done
           compiler="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang"
           mkdir -p "$RUNNER_TEMP/thread-affinity-client"
           "$compiler" -std=c11 -O2 -Wall -Wextra -Werror \
@@ -88,7 +95,8 @@ jobs:
           if binary[:6] != b'\x7fELF\x02\x01' or binary[18:20] != b'\xb7\x00':
               raise SystemExit('Client must be a little-endian ARM64 ELF')
           sources = ['efficiency/thread_affinity/' + name for name in (
-              'affinityctl.c', 'adaptive_watch.c', 'adaptive_watch.h', 'scene_context_wire.h')]
+              'affinityctl.c', 'adaptive_watch.c', 'adaptive_watch.h', 'scene_context_wire.h',
+              'scene_provenance.h', 'test_scene_provenance.c')]
           (output / 'source-commit.txt').write_text(source + '\n')
           (output / 'provenance.json').write_text(json.dumps({
               'source_commit': source,

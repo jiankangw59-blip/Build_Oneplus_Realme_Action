@@ -3,10 +3,12 @@
 #include <linux/capability.h>
 #include <linux/cred.h>
 #include <linux/ctype.h>
+#include <linux/cpu.h>
 #include <linux/cpufreq.h>
 #include <linux/dma-fence.h>
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/hrtimer.h>
 #include <linux/init.h>
 #include <linux/irq_work.h>
 #include <linux/jiffies.h>
@@ -35,6 +37,7 @@
 #include <trace/events/sched.h>
 #include <asm/ptrace.h>
 
+#include "../frame_policy.h"
 #include "frame_control.h"
 #include "fas_frames.h"
 #include "fas_task_load.h"
@@ -84,6 +87,7 @@ struct fp_stream {
 struct fp_pmu {
 	struct perf_event *cycles;
 	u64 count, enabled, running, timestamp;
+	u64 contention_at;
 };
 
 struct fp_game_cpu {
@@ -121,6 +125,14 @@ static struct fp_scene_limiter_history scene_history[FP_MAX_CPUS];
 static struct fp_scene_limiter_vote_state scene_votes[FP_MAX_CPUS];
 static struct fp_scene_limiter_core scene_core;
 static u64 scene_native_samples;
+static u64 scene_feedback_escapes, scene_cap_deadline, scene_cap_hold_until;
+static u64 scene_feedback_pressure_fallbacks, scene_feedback_source_expirations;
+static u64 scene_feedback_lease_expirations;
+static u32 scene_capped_policies;
+static bool scene_feedback_context, scene_feedback_session, scene_feedback_sampling;
+static bool scene_feedback_requested, scene_feedback_boot_deferred;
+static const char *scene_feedback_block_reason = "disabled";
+static int scene_feedback_error;
 static bool scene_gesture_live, scene_notify_live;
 static u64 scene_feedback_at;
 static struct fp_scene_event_state scene_sched_events;
@@ -168,8 +180,8 @@ static char foreground[FP_PACKAGE];
 static struct {
 	char package[FP_PACKAGE];
 	bool valid, game, off;
-	bool inactive;
-	u64 provider_epoch;
+	bool inactive, feedback_expired;
+	u64 provider_epoch, feedback_deadline;
 } pending_scene;
 static bool configured, source_valid, source_game, display_off, registered;
 static bool scene_inactive;
@@ -194,12 +206,17 @@ static bool scene_gesture_boundary; /* frame_lock */
 #if IS_ENABLED(CONFIG_FRAME_POLICY_KUNIT_TEST)
 static bool test_activity_present_at_game_start;
 static bool (*test_scene_cpu_sample)(unsigned int cpu, u32 *khz);
+static u64 test_scene_boottime;
+static bool test_scene_pressure;
+static u32 test_scene_cur_khz;
 #endif
 
 static void apply_control(struct work_struct *work);
 static void apply_frame(struct work_struct *work);
 static void expire_frame(struct work_struct *work);
 static void expire_scene_feedback(struct work_struct *work);
+static void expire_scene_cap(struct work_struct *work);
+static void expire_scene_source(struct work_struct *work);
 static void apply_scene(struct work_struct *work);
 static void scene_switch(void *data, bool preempt, struct task_struct *previous,
 			 struct task_struct *next, unsigned int prev_state);
@@ -214,6 +231,20 @@ static DECLARE_WORK(frame_work, apply_frame);
 static DECLARE_WORK(scene_work, apply_scene);
 static DECLARE_DELAYED_WORK(expire_work, expire_frame);
 static DECLARE_DELAYED_WORK(scene_feedback_deadline, expire_scene_feedback);
+static DECLARE_WORK(scene_cap_expiry, expire_scene_cap);
+static DECLARE_WORK(scene_source_expiry, expire_scene_source);
+static struct hrtimer scene_cap_timer, scene_source_timer;
+
+static u64 scene_feedback_boottime(void)
+{
+#if IS_ENABLED(CONFIG_FRAME_POLICY_KUNIT_TEST)
+	u64 test_now = READ_ONCE(test_scene_boottime);
+
+	if (test_now)
+		return test_now;
+#endif
+	return ktime_get_boottime_ns();
+}
 
 static bool observe_only(void)
 {
@@ -340,6 +371,10 @@ static void stop_pmus(void)
 	 * cancellation is sufficient: no two policy works run concurrently.
 	 */
 	cancel_delayed_work(&scene_feedback_deadline);
+	hrtimer_cancel(&scene_cap_timer);
+	WRITE_ONCE(scene_feedback_sampling, false);
+	scene_cap_deadline = scene_cap_hold_until = 0;
+	scene_capped_policies = 0;
 	if (!pmus)
 		return;
 	for_each_possible_cpu(cpu) {
@@ -352,10 +387,12 @@ static void stop_pmus(void)
 
 static const struct fp_scene_aux_cpu *native_scene_cpu(unsigned int index)
 {
-	const struct fp_scene_aux_profile *profile = fp_scene_aux_for(foreground,
-		source_game, display_off, scene_inactive);
+	const struct fp_scene_aux_profile *profile;
 
-	if (!profile || index >= configuration.cpu_count ||
+	if (!scene_feedback_context || index >= configuration.cpu_count)
+		return NULL;
+	profile = fp_scene_aux_for(foreground, source_game, display_off, scene_inactive);
+	if (!profile ||
 	    !(profile->cpus[index].feedback_mask & FP_AUX_FEEDBACK_ADDITIVE) ||
 	    !profile->cpus[index].additive_count)
 		return NULL;
@@ -368,6 +405,23 @@ static bool native_scene_feedback(void)
 
 	for (i = 0; i < configuration.cpu_count; i++)
 		if (native_scene_cpu(i))
+			return true;
+	return false;
+}
+
+static bool active_scene_feedback_configured(void)
+{
+	const struct fp_scene_aux_profile *profile;
+	unsigned int i;
+
+	if (!scene_feedback_session)
+		return false;
+	profile = fp_scene_aux_for(foreground, false, false, false);
+	if (!profile)
+		return false;
+	for (i = 0; i < configuration.cpu_count; i++)
+		if ((profile->cpus[i].feedback_mask & FP_AUX_FEEDBACK_ADDITIVE) &&
+		    profile->cpus[i].additive_count)
 			return true;
 	return false;
 }
@@ -405,8 +459,7 @@ static int start_pmus(void)
 		for_each_cpu(cpu, policy->related_cpus) {
 			struct fp_pmu *sample = &pmus[cpu];
 
-			if (sample->cycles || !cpu_online(cpu) || (native && cpu < 64 &&
-			    (native->excludes_mask & (1ULL << cpu))))
+			if (sample->cycles || !cpu_online(cpu))
 				continue;
 #if IS_ENABLED(CONFIG_FRAME_POLICY_KUNIT_TEST)
 			if (test_scene_cpu_sample)
@@ -453,6 +506,7 @@ static int start_pmus(void)
 	if (error)
 		goto fail;
 	scene_trace = true;
+	WRITE_ONCE(scene_feedback_sampling, native_scene_feedback());
 	atomic64_set(&next_scene_sample, 0);
 	return 0;
 fail:
@@ -1140,7 +1194,8 @@ static void scene_feedback_changed(u64 epoch)
 	/* Called under the input backend lock, potentially input_dev.event_lock.
 	 * Only irq_work crosses into policy workqueue pool locks.
 	 */
-	if (epoch == READ_ONCE(scene_activity_epoch) && READ_ONCE(scene_active))
+	if (epoch == READ_ONCE(scene_activity_epoch) && READ_ONCE(scene_active) &&
+	    READ_ONCE(scene_feedback_sampling))
 		irq_work_queue(&scene_irq_work);
 }
 
@@ -1158,7 +1213,7 @@ static void reconcile_scene_activity(void)
 	struct fp_scene_event_config events = {};
 	const struct fp_scene_aux_options *options = fp_scene_aux_options();
 	unsigned long flags;
-	bool current_source, boundary_pending;
+	bool current_source, boundary_pending, collect_feedback;
 
 	spin_lock_irqsave(&frame_lock, flags);
 	context.epoch = scene_activity_epoch;
@@ -1182,15 +1237,18 @@ static void reconcile_scene_activity(void)
 		!strcmp(foreground, "com.oplus.launcher");
 	active = fp_scene_select(scene_table, foreground, source_game, display_off, false);
 	inactive = fp_scene_select(scene_table, foreground, source_game, display_off, true);
+	collect_feedback = active && active_scene_feedback_configured();
 	context.enabled = configured && current_source && scene_table &&
 		(fp_scene_activity_needed(active, inactive, configuration.flags, configuration.cpu_count) ||
 		 fp_scene_aux_activity_needed(foreground, source_game, display_off,
 			(configuration.flags & FP_CPU) && !observe_only() && (active || inactive)) ||
-		 ((configuration.flags & FP_CPU) && !observe_only() && native_scene_feedback()));
+		 collect_feedback);
 	scene_activity_backend_configure(&context,
 		configuration.cpu_count ? configuration.cpus[0].cpu : 0);
-	if (context.enabled && !context.game && !context.screen_off && native_scene_feedback() &&
-	    (configuration.flags & FP_CPU) && !observe_only() && options) {
+	/* Keep physical gesture tracking across an inactive/active handoff.
+	 * The inactive branch owns neither native PMUs nor a dynamic cap.
+	 */
+	if (context.enabled && !context.game && !context.screen_off && collect_feedback && options) {
 		events.gesture_duration_ms = options->gesture_duration_ms;
 		scene_activity_backend_set_feedback(context.epoch, &events, scene_feedback_changed);
 	} else {
@@ -1208,7 +1266,9 @@ static void apply_control(struct work_struct *work)
 	unsigned long flags;
 	u64 epoch;
 	bool aux_applied = false;
-	bool clear_gesture;
+	bool clear_gesture, legacy_feedback;
+	u64 boottime;
+	int error;
 
 	mutex_lock(&config_lock);
 	spin_lock_irqsave(&frame_lock, flags);
@@ -1234,6 +1294,39 @@ static void apply_control(struct work_struct *work)
 	source_game = next.game;
 	display_off = next.off;
 	scene_inactive = next.inactive;
+	boottime = scene_feedback_boottime();
+	WRITE_ONCE(scene_feedback_requested, configured && fp_scene_aux_has_feedback());
+	/* A source-only update may have skipped a rebind while feedback was
+	 * disabled. Pair the new requested state with its latest authorization.
+	 */
+	spin_lock_irqsave(&frame_lock, flags);
+	if (generation == epoch) {
+		next.feedback_deadline = pending_scene.feedback_deadline;
+		next.feedback_expired = pending_scene.feedback_expired;
+	}
+	spin_unlock_irqrestore(&frame_lock, flags);
+	WRITE_ONCE(scene_feedback_boot_deferred, scene_feedback_requested && boottime < next.feedback_deadline &&
+		boottime < FP_SCENE_FEEDBACK_BOOT_NS);
+	scene_feedback_session = !observe_only() && (configuration.flags & FP_CPU) &&
+		fp_scene_feedback_eligible(boottime < next.feedback_deadline,
+			next.valid, next.off, next.game, false, boottime);
+	scene_feedback_context = scene_feedback_session && !next.inactive;
+	scene_feedback_error = 0;
+	if (!scene_feedback_requested || observe_only() || !(configuration.flags & FP_CPU))
+		scene_feedback_block_reason = "disabled";
+	else if (display_off || source_game || scene_inactive)
+		scene_feedback_block_reason = display_off ? "display_off" : source_game ? "game" : "inactive";
+	else if (boottime < FP_SCENE_FEEDBACK_BOOT_NS)
+		scene_feedback_block_reason = "boot_grace";
+	else if (boottime >= next.feedback_deadline)
+		scene_feedback_block_reason = next.feedback_expired || next.feedback_deadline ?
+			"source_expired" : "source_unverified";
+	else
+		scene_feedback_block_reason = "profile";
+	if (scene_feedback_requested)
+		queue_work(policy_wq, &scene_source_expiry);
+	else
+		hrtimer_cancel(&scene_source_timer);
 	if (configured) {
 		last_error = 0;
 		last_error_stage = "none";
@@ -1260,10 +1353,18 @@ static void apply_control(struct work_struct *work)
 			goto out;
 		}
 		last_error = add_requests(false);
+		legacy_feedback = !scene_table || fp_scene_uses_feedback(scene_profile, configuration.cpu_count);
 		if (!last_error && !display_off && (configuration.flags & FP_CPU) &&
-		    (!scene_table || fp_scene_uses_feedback(scene_profile, configuration.cpu_count) ||
-		     native_scene_feedback()))
-			last_error = start_pmus();
+		    (legacy_feedback || native_scene_feedback())) {
+			error = start_pmus();
+			/* Optional typed feedback failure leaves static QoS in force. */
+			if (error && legacy_feedback)
+				last_error = error;
+			if (native_scene_feedback()) {
+				scene_feedback_error = error;
+				scene_feedback_block_reason = error ? "pmu_error" : "no_sample";
+			}
+		}
 		if (last_error)
 			remove_requests();
 		scene_active = !last_error;
@@ -1310,11 +1411,26 @@ static void scene_switch(void *data, bool preempt, struct task_struct *previous,
 	u64 now, due;
 	unsigned long flags;
 	bool pulse = false;
+	bool contention = false;
 
 	if (!READ_ONCE(scene_active) || READ_ONCE(display_off) || !READ_ONCE(pmus) ||
 	    READ_ONCE(applied_generation) != READ_ONCE(generation))
 		return;
 	now = ktime_get_mono_fast_ns();
+	/* The previous task is still runnable after losing this CPU. This sees
+	 * local contention even when other CPUs are idle or cannot run it.
+	 */
+	if (READ_ONCE(scene_feedback_sampling) &&
+#if IS_ENABLED(CONFIG_FRAME_POLICY_KUNIT_TEST)
+	    !test_scene_cpu_sample &&
+#endif
+	    !is_idle_task(previous) && !is_idle_task(next) &&
+	    (preempt || prev_state == TASK_RUNNING)) {
+		struct fp_pmu *sample = &pmus[raw_smp_processor_id()];
+
+		contention = !fp_scene_feedback_recent_contention(now, READ_ONCE(sample->contention_at));
+		WRITE_ONCE(sample->contention_at, now);
+	}
 	if (READ_ONCE(scene_sched_events.watch_kswapd)) {
 		spin_lock_irqsave(&frame_lock, flags);
 		pulse = fp_scene_event_sched_switch(&scene_sched_events, scene_activity_epoch, now,
@@ -1324,7 +1440,7 @@ static void scene_switch(void *data, bool preempt, struct task_struct *previous,
 		spin_unlock_irqrestore(&frame_lock, flags);
 	}
 	due = atomic64_read(&next_scene_sample);
-	if (pulse || (now >= due &&
+	if (contention || pulse || (now >= due &&
 	    atomic64_cmpxchg(&next_scene_sample, due, now + 80000000ULL) == due))
 		irq_work_queue(&scene_irq_work);
 }
@@ -1342,6 +1458,101 @@ static void expire_scene_feedback(struct work_struct *work)
 		queue_work(policy_wq, &scene_work);
 }
 
+static enum hrtimer_restart scene_expiry_timer(struct hrtimer *timer)
+{
+	struct workqueue_struct *wq = READ_ONCE(policy_wq);
+
+	if (wq)
+		queue_work(wq, timer == &scene_cap_timer ? &scene_cap_expiry : &scene_source_expiry);
+	return HRTIMER_NORESTART;
+}
+
+static void expire_scene_source(struct work_struct *work)
+{
+	unsigned long flags;
+	u64 now = scene_feedback_boottime(), deadline;
+	bool expired = false;
+
+	spin_lock_irqsave(&frame_lock, flags);
+	deadline = pending_scene.feedback_deadline;
+	if (deadline && deadline <= now) {
+		pending_scene.feedback_expired = true;
+		pending_scene.feedback_deadline = 0;
+		scene_feedback_source_expirations++;
+		if (READ_ONCE(scene_feedback_requested)) {
+			generation++;
+			expired = true;
+		}
+		deadline = 0;
+	}
+	spin_unlock_irqrestore(&frame_lock, flags);
+	if (deadline && READ_ONCE(configured) && READ_ONCE(scene_feedback_requested))
+		hrtimer_start(&scene_source_timer, ns_to_ktime(deadline), HRTIMER_MODE_ABS);
+	else
+		hrtimer_cancel(&scene_source_timer);
+	if (expired && READ_ONCE(configured))
+		queue_work(policy_wq, &control_work);
+}
+
+/* config_lock and the ordered queue serialize cap leases with Scene changes. */
+static void restore_scene_cap(unsigned int index)
+{
+	struct fp_cpu_request *request = &cpu_requests[index];
+	u32 ceiling;
+	int error;
+
+	if (!(scene_capped_policies & BIT(index)))
+		return;
+	ceiling = scene_profile->cpus[index].limits.max_khz;
+	scene_capped_policies &= ~BIT(index);
+	scene_feedback_escapes++;
+	error = freq_qos_request_active(&request->max) ?
+		freq_qos_update_request(&request->max, ceiling) : -EINVAL;
+	if (error < 0) {
+		/* A failing restore must not leave a lower maximum behind. The
+		 * rest of the controller, including GPU, continues independently.
+		 */
+		if (freq_qos_request_active(&request->max))
+			freq_qos_remove_request(&request->max);
+		cpu_ceilings[index] = 0;
+		last_error = error;
+		last_error_stage = "scene_feedback_restore";
+	} else {
+		cpu_ceilings[index] = ceiling;
+	}
+}
+
+static void restore_expired_scene_caps(u64 now)
+{
+	unsigned int i;
+
+	if (scene_capped_policies && now >= scene_cap_deadline && scene_active && scene_profile &&
+	    applied_generation == READ_ONCE(generation)) {
+		for (i = 0; i < configuration.cpu_count; i++)
+			restore_scene_cap(i);
+		scene_cap_deadline = 0;
+		scene_cap_hold_until = now + FP_SCENE_FEEDBACK_CONTENTION_NS;
+		scene_feedback_lease_expirations++;
+		scene_feedback_block_reason = "cap_lease_expired";
+	}
+}
+
+static void expire_scene_cap(struct work_struct *work)
+{
+	u64 now;
+
+	mutex_lock(&config_lock);
+	now = scene_feedback_boottime();
+	restore_expired_scene_caps(now);
+	/* Old queued work can race with a later lease. In that case only arm
+	 * the remaining deadline, with no resampling from the timer.
+	 */
+	if (scene_capped_policies && now < scene_cap_deadline &&
+	    applied_generation == READ_ONCE(generation))
+		hrtimer_start(&scene_cap_timer, ns_to_ktime(scene_cap_deadline), HRTIMER_MODE_ABS);
+	mutex_unlock(&config_lock);
+}
+
 static void apply_scene(struct work_struct *work)
 {
 	u32 effective[FP_MAX_CPUS] = {};
@@ -1350,17 +1561,32 @@ static void apply_scene(struct work_struct *work)
 	const struct fp_scene_aux_profile *aux_profile;
 	const struct fp_scene_aux_options *options;
 	unsigned int i, cpu;
-	u64 now;
+	u64 now, boottime;
 	u64 epoch, deadline;
 	unsigned long flags;
 	u32 core_demand = 0;
-	bool launcher, enabled, special_peak, have_native = false;
+	bool launcher, enabled, special_peak, pressured, have_native = false;
+	bool pressure_fallback = false, no_sample = false;
 
 	mutex_lock(&config_lock);
-	if (!scene_active || display_off || !pmus || applied_generation != generation)
+	if (!scene_active || display_off || !pmus || applied_generation != READ_ONCE(generation))
 		goto out;
 	now = ktime_get_ns();
+	boottime = scene_feedback_boottime();
 	epoch = applied_generation;
+	restore_expired_scene_caps(boottime);
+	if (scene_feedback_sampling && boottime >= READ_ONCE(pending_scene.feedback_deadline)) {
+		for (i = 0; i < configuration.cpu_count; i++)
+			restore_scene_cap(i);
+		scene_feedback_block_reason = "source_expired";
+		queue_work(policy_wq, &scene_source_expiry);
+		goto out;
+	}
+	pressured = scene_feedback_sampling && nr_running() > num_online_cpus();
+#if IS_ENABLED(CONFIG_FRAME_POLICY_KUNIT_TEST)
+	if (test_scene_cpu_sample)
+		pressured = test_scene_pressure;
+#endif
 	scene_activity_backend_status(&activity);
 	scene_activity_backend_feedback(scene_activity_epoch, now, &input_events);
 	spin_lock_irqsave(&frame_lock, flags);
@@ -1380,14 +1606,23 @@ static void apply_scene(struct work_struct *work)
 		const struct fp_scene_aux_cpu *native = native_scene_cpu(i);
 		u32 ceiling, sample_count = 0;
 		int error;
-		bool have_data = false;
+		bool have_data = false, complete = true, local_pressure = false;
 
-		if (!policy)
+		if (!policy) {
+			if (native) {
+				no_sample = true;
+				restore_scene_cap(i);
+			}
 			continue;
+		}
 		for_each_cpu(cpu, policy->related_cpus) {
 			struct fp_pmu *sample = &pmus[cpu];
 			u64 count, enabled, running, cycles, dt, denabled, drunning;
 
+			if (!cpu_online(cpu))
+				continue;
+			if (native && fp_scene_feedback_recent_contention(now, READ_ONCE(sample->contention_at)))
+				local_pressure = true;
 #if IS_ENABLED(CONFIG_FRAME_POLICY_KUNIT_TEST)
 			if (test_scene_cpu_sample) {
 				u32 khz;
@@ -1398,19 +1633,25 @@ static void apply_scene(struct work_struct *work)
 						scene_cpu_samples[sample_count++] =
 							(struct fp_scene_limiter_cpu_sample){cpu, khz, true};
 					have_data = true;
+				} else {
+					complete = false;
 				}
 				continue;
 			}
 #endif
-			if (!sample->cycles)
+			if (!sample->cycles) {
+				complete = false;
 				continue;
+			}
 			count = perf_event_read_value(sample->cycles, &enabled, &running);
 			cycles = count - sample->count;
 			dt = now - sample->timestamp;
 			denabled = enabled - sample->enabled;
 			drunning = running - sample->running;
 			if (dt && drunning && denabled && count >= sample->count &&
-			    enabled >= sample->enabled && running >= sample->running) {
+			    enabled >= sample->enabled && running >= sample->running &&
+			    (!native || (dt >= FP_SCENE_FEEDBACK_SAMPLE_MIN_NS &&
+					 dt <= FP_SCENE_FEEDBACK_SAMPLE_MAX_NS && drunning >= denabled - denabled / 4))) {
 				u64 scaled = mul_u64_u64_div_u64(cycles, denabled, drunning);
 				u64 khz = mul_u64_u64_div_u64(scaled, 1000000, dt);
 
@@ -1421,6 +1662,8 @@ static void apply_scene(struct work_struct *work)
 						(struct fp_scene_limiter_cpu_sample){cpu,
 						min_t(u64, khz, policy->cpuinfo.max_freq), true};
 				have_data = true;
+			} else {
+				complete = false;
 			}
 			sample->count = count;
 			sample->enabled = enabled;
@@ -1428,6 +1671,10 @@ static void apply_scene(struct work_struct *work)
 			sample->timestamp = now;
 		}
 		if (!have_data || observe_only() || !cpu_requests[i].policy) {
+			if (native) {
+				no_sample = true;
+				restore_scene_cap(i);
+			}
 			cpufreq_cpu_put(policy);
 			continue;
 		}
@@ -1439,14 +1686,24 @@ static void apply_scene(struct work_struct *work)
 			struct fp_scene_limiter_load load;
 			struct fp_scene_limiter_margin_step margins[FP_MAX_MARGINS];
 			const struct fp_limits *limits = &scene_profile->cpus[i].limits;
-			u32 mt, perfect, smooth, j;
+			u32 mt, perfect, smooth, j, current_khz = READ_ONCE(policy->cur);
 			s32 margin;
 
+			if (!complete || pressured || local_pressure || boottime < scene_cap_hold_until ||
+			    !freq_qos_request_active(&cpu_requests[i].max)) {
+				pressure_fallback |= pressured || local_pressure;
+				no_sample |= !complete;
+				restore_scene_cap(i);
+				cpufreq_cpu_put(policy);
+				continue;
+			}
 			mt = fp_scene_limiter_mt(native->mt_milli_percent, i,
 				fp_scene_limiter_core_blend(&scene_core, i,
 					native->limiter_cluster_count != 0), enabled);
 			if (!fp_scene_limiter_aggregate(scene_cpu_samples, sample_count,
 				native->excludes_mask, mt, &load)) {
+				no_sample = true;
+				restore_scene_cap(i);
 				cpufreq_cpu_put(policy);
 				continue;
 			}
@@ -1470,19 +1727,30 @@ static void apply_scene(struct work_struct *work)
 				margin, perfect, 0, enabled);
 			core_demand = max(core_demand, ceiling);
 			have_native = true;
-			ceiling = snap_game_ceiling(policy,
-				clamp(ceiling, limits->min_khz, limits->max_khz), limits);
-			if (!ceiling) {
-				cpufreq_cpu_put(policy);
-				last_error = -ERANGE;
-				last_error_stage = "scene_cpu_opp";
-				remove_requests();
-				release_gpu_mode();
-				configured = false;
-				break;
-			}
-			ceiling = fp_scene_limiter_vote(&scene_votes[i], ceiling);
+#if IS_ENABLED(CONFIG_FRAME_POLICY_KUNIT_TEST)
+			if (test_scene_cpu_sample && test_scene_cur_khz)
+				current_khz = test_scene_cur_khz;
+#endif
+			pressure_fallback |= fp_scene_feedback_saturated(effective[i], current_khz);
+			no_sample |= !current_khz || !effective[i];
+			ceiling = fp_scene_feedback_safe_ceiling(ceiling, effective[i], current_khz,
+				limits->min_khz, limits->max_khz, false);
 			scene_native_samples++;
+			if (ceiling == limits->max_khz ||
+			    !(ceiling = snap_game_ceiling(policy, ceiling, limits))) {
+				restore_scene_cap(i);
+				cpufreq_cpu_put(policy);
+				continue;
+			}
+			/* Downward filtering is fine, but its deadband cannot keep a
+			 * previous vote below the newly required safety candidate.
+			 */
+			ceiling = max(ceiling, fp_scene_limiter_vote(&scene_votes[i], ceiling));
+			if (ceiling >= limits->max_khz) {
+				restore_scene_cap(i);
+				cpufreq_cpu_put(policy);
+				continue;
+			}
 		} else {
 			ceiling = scene_profile ?
 				fp_scene_profile_ceiling(effective[i], &scene_profile->cpus[i]) :
@@ -1495,6 +1763,10 @@ static void apply_scene(struct work_struct *work)
 			continue;
 		error = freq_qos_update_request(&cpu_requests[i].max, ceiling);
 		if (error < 0) {
+			if (native) {
+				restore_scene_cap(i);
+				continue;
+			}
 			last_error = error;
 			last_error_stage = "scene_cpu_qos";
 			remove_requests();
@@ -1503,8 +1775,26 @@ static void apply_scene(struct work_struct *work)
 			break;
 		}
 		cpu_ceilings[i] = ceiling;
+		if (native) {
+			if (!scene_cap_deadline) {
+				scene_cap_deadline = boottime + FP_SCENE_FEEDBACK_LEASE_NS;
+				hrtimer_start(&scene_cap_timer, ns_to_ktime(scene_cap_deadline), HRTIMER_MODE_ABS);
+			}
+			scene_capped_policies |= BIT(i);
+		}
 	}
-	if (configured && scene_active && have_native && aux_profile && options && configuration.cpu_count == 2 &&
+	if (!scene_capped_policies && scene_cap_deadline) {
+		hrtimer_cancel(&scene_cap_timer);
+		scene_cap_deadline = 0;
+	}
+	if (scene_feedback_sampling) {
+		if (pressure_fallback)
+			scene_feedback_pressure_fallbacks++;
+		scene_feedback_block_reason = pressure_fallback ? "pressure" : no_sample ? "no_sample" :
+			boottime < scene_cap_hold_until ? "cap_hold" : "none";
+	}
+	if (configured && scene_active && have_native && !pressure_fallback && !no_sample &&
+	    aux_profile && options && configuration.cpu_count == 2 &&
 	    (options->valid_mask & FP_AUX_OPT_SOURCE) &&
 	    aux_profile->cpus[0].limiter_cluster_count && epoch == READ_ONCE(generation)) {
 		const struct fp_scene_aux_cpu *first = &aux_profile->cpus[0];
@@ -2119,21 +2409,46 @@ out:
 
 void frame_policy_scene_full(const char *package, bool off, bool game, u64 source_epoch)
 {
+	frame_policy_scene_context(package, off, game, source_epoch, 0);
+}
+
+void frame_policy_scene_context(const char *package, bool off, bool game,
+				u64 source_epoch, u64 feedback_deadline)
+{
 	unsigned long flags;
 	bool valid = package && *package;
+	bool recheck_source = false;
+	u64 now = scene_feedback_boottime();
 
+	if (!valid || off || game || !fp_scene_feedback_valid_source(now, feedback_deadline))
+		feedback_deadline = 0;
 	/* The affinity/event provider must never wait for PMU or probe teardown. */
 	spin_lock_irqsave(&frame_lock, flags);
 	if (pending_scene.valid == valid && pending_scene.game == (valid && game) &&
 	    pending_scene.off == off &&
 	    !strncmp(pending_scene.package, valid ? package : "", sizeof(pending_scene.package))) {
-		if (pending_scene.provider_epoch == source_epoch || (valid && game && !off)) {
+		if (pending_scene.provider_epoch == source_epoch) {
+			u64 previous_deadline = pending_scene.feedback_deadline;
+			bool prior_fresh = previous_deadline > now;
+
+			/* Authorization renewal/revocation is not user activity. */
+			if (feedback_deadline || previous_deadline) {
+				pending_scene.feedback_deadline = feedback_deadline;
+				pending_scene.feedback_expired = !feedback_deadline && previous_deadline <= now;
+			}
+			if (READ_ONCE(scene_feedback_requested) &&
+			    (prior_fresh != !!feedback_deadline || (!feedback_deadline && previous_deadline) ||
+			     (feedback_deadline && READ_ONCE(scene_feedback_boot_deferred) && now >= FP_SCENE_FEEDBACK_BOOT_NS)))
+				goto refresh;
+			recheck_source = feedback_deadline != previous_deadline;
+			goto unchanged;
+		}
+		if (valid && game && !off) {
 			/* Keep latest visible/windowed epoch for a later Scene transition,
 			 * but never reprobe a continuing game's unchanged owner/package.
 			 */
 			pending_scene.provider_epoch = source_epoch;
-			spin_unlock_irqrestore(&frame_lock, flags);
-			return;
+			goto unchanged;
 		}
 	}
 	pending_scene.valid = valid;
@@ -2142,14 +2457,22 @@ void frame_policy_scene_full(const char *package, bool off, bool game, u64 sourc
 	pending_scene.game = pending_scene.valid && game;
 	pending_scene.off = off;
 	pending_scene.inactive = false;
+	pending_scene.feedback_deadline = feedback_deadline;
+	pending_scene.feedback_expired = false;
 	pending_scene.provider_epoch = source_epoch;
 	if (!valid || off || game)
 		scene_gesture_boundary = true;
 	scene_activity_epoch++;
+refresh:
 	generation++;
 	spin_unlock_irqrestore(&frame_lock, flags);
 	if (policy_wq && READ_ONCE(configured))
 		queue_work(policy_wq, &control_work);
+	return;
+unchanged:
+	spin_unlock_irqrestore(&frame_lock, flags);
+	if (recheck_source && policy_wq && READ_ONCE(configured) && READ_ONCE(scene_feedback_requested))
+		queue_work(policy_wq, &scene_source_expiry);
 }
 
 void frame_policy_scene(const char *package, bool off, bool game)
@@ -2631,6 +2954,8 @@ static int format_policy_status(char *status, size_t capacity, const struct sab_
 	struct fp_scene_gpu_aux_status gpu_aux;
 	unsigned long flags;
 	u64 frames, used, errors, epoch, gpu_count, gpu_missing, gpu_average, overflows, inactive_events;
+	u64 source_epoch, source_deadline, source_expirations;
+	bool feedback_eligible;
 	unsigned int level, gpu_level, fps;
 	int length, renderer;
 
@@ -2651,10 +2976,17 @@ static int format_policy_status(char *status, size_t capacity, const struct sab_
 	overflows = fas_overflows;
 	renderer = render_cpu;
 	inactive_events = scene_inactive_events;
+	source_epoch = pending_scene.provider_epoch;
+	source_deadline = pending_scene.feedback_deadline;
+	source_expirations = scene_feedback_source_expirations;
 	spin_unlock_irqrestore(&frame_lock, flags);
+	feedback_eligible = scene_active && native_scene_feedback() && applied_generation == epoch &&
+		scene_feedback_boottime() < source_deadline;
 	length = scnprintf(status, capacity,
 		"abi=%u\nconfigured=%u\nobserve=%u\nowner=%s\nforeground=%s\n"
-		"features=cpu,scene_pmu,game_frames,gpu,gpu_file_credentials,game_relations,fps_per_game,scene_table,scene_activity,scene_aux,fas_common_p,fas_tuning,fas_task_util,fas_util_limit_v1\n"
+		"features=cpu,scene_pmu,game_frames,gpu,gpu_file_credentials,game_relations,fps_per_game,"
+		"scene_table,scene_activity,scene_aux,fas_common_p,fas_tuning,fas_task_util,fas_util_limit_v1,"
+		"scene_feedback_safe_v1\n"
 		"game_pid=%d\nprobe=%u\ngeneration=%llu\napplied_generation=%llu\n"
 		"frames=%llu\nselected_frames=%llu\nframe_errors=%llu\nlevel=%u\n"
 		"qualified_fps=%u\n"
@@ -2680,6 +3012,10 @@ static int format_policy_status(char *status, size_t capacity, const struct sab_
 		"aux_owned_mask=%08x\naux_conflict_mask=%08x\n"
 		"aux_abi=%u\naux_table_bytes=%zu\naux_feedback_supported=1\n"
 		"scene_native_samples=%llu\nscene_native_feedback=%u\nscene_core_enabled_mask=%x\n"
+		"scene_feedback_requested=%u\nscene_feedback_eligible=%u\nscene_feedback_block_reason=%s\n"
+		"scene_feedback_source_epoch=%llu\nscene_feedback_source_deadline_boottime_ns=%llu\nscene_feedback_source_expirations=%llu\n"
+		"scene_feedback_cap_mask=%x\nscene_feedback_cap_deadline_boottime_ns=%llu\nscene_feedback_escapes=%llu\n"
+		"scene_feedback_lease_expirations=%llu\nscene_feedback_pressure_fallbacks=%llu\nscene_feedback_error=%d\n"
 		"scene_core_retained=%u\nscene_gesture_pulse=%u\nscene_notify_pulse=%u\nscene_feedback_deadline_ns=%llu\n"
 		"gpu_aux_prepared=%u\ngpu_aux_target=%u\ngpu_aux_owned_mask=%x\ngpu_aux_conflict_mask=%x\n"
 		"gpu_aux_satisfied_mask=%x\ngpu_aux_error=%d\ngpu_aux_stage=%s\ngpu_aux_knob=%d\n"
@@ -2709,7 +3045,12 @@ static int format_policy_status(char *status, size_t capacity, const struct sab_
 		aux.cpu, aux.knob, aux.owned, aux.conflicts, aux.writes, aux.rollbacks,
 		aux.owned_mask, aux.conflict_mask,
 		FP_SCENE_AUX_ABI, sizeof(struct fp_scene_aux_table), scene_native_samples,
-		scene_active && !!pmus && native_scene_feedback(), scene_core.enabled_clusters, scene_core.retained,
+		feedback_eligible && !!pmus, scene_core.enabled_clusters,
+		scene_feedback_requested, feedback_eligible, scene_feedback_block_reason,
+		source_epoch, source_deadline, source_expirations,
+		scene_capped_policies, scene_cap_deadline, scene_feedback_escapes,
+		scene_feedback_lease_expirations, scene_feedback_pressure_fallbacks, scene_feedback_error,
+		scene_core.retained,
 		scene_gesture_live, scene_notify_live, scene_feedback_at,
 		gpu_aux.prepared, gpu_aux.target, gpu_aux.owned_mask, gpu_aux.conflict_mask,
 		gpu_aux.satisfied_mask, gpu_aux.error, gpu_aux.stage, gpu_aux.knob,
@@ -2759,6 +3100,10 @@ static int __init frame_policy_init(void)
 	consumer.filter = probe_filter;
 	init_irq_work(&scene_irq_work, scene_irq);
 	init_irq_work(&activity_control_irq, activity_control_irq_fn);
+	hrtimer_init(&scene_cap_timer, CLOCK_BOOTTIME, HRTIMER_MODE_ABS);
+	scene_cap_timer.function = scene_expiry_timer;
+	hrtimer_init(&scene_source_timer, CLOCK_BOOTTIME, HRTIMER_MODE_ABS);
+	scene_source_timer.function = scene_expiry_timer;
 	policy_wq = alloc_ordered_workqueue("frame_policy", WQ_FREEZABLE | WQ_POWER_EFFICIENT);
 	if (!policy_wq)
 		return -ENOMEM;
@@ -2801,6 +3146,14 @@ static void __exit frame_policy_exit(void)
 		gpu_governor_file = NULL;
 	}
 	mutex_unlock(&config_lock);
+	/* No future configured work may arm the source timer. Flush before
+	 * quiescing its callback and the cap work that may already be queued.
+	 */
+	hrtimer_cancel(&scene_source_timer);
+	cancel_work_sync(&scene_source_expiry);
+	hrtimer_cancel(&scene_source_timer);
+	cancel_work_sync(&scene_source_expiry);
+	cancel_work_sync(&scene_cap_expiry);
 	cancel_work_sync(&control_work);
 	cancel_work_sync(&frame_work);
 	cancel_work_sync(&scene_work);

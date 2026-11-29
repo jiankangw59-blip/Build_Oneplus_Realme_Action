@@ -936,8 +936,15 @@ static int replace_scene(struct file *file, struct scene_context *next)
 		goto out;
 	}
 	previous = scene;
-	if (next && previous && !memcmp(next, previous, sizeof(*next)))
+	if (next && previous && !memcmp(next, previous, offsetof(struct scene_context, feedback_deadline_ns))) {
+		/* A fresh update may renew feedback without changing thread rules. */
+		if (next->feedback_deadline_ns != previous->feedback_deadline_ns) {
+			previous->feedback_deadline_ns = next->feedback_deadline_ns;
+			frame_policy_scene_context(next->foreground, next->display_off,
+				next->game, scene_source_epoch, next->feedback_deadline_ns);
+		}
 		goto out;
+	}
 	rescan = policy && policy->adaptive_scope[0];
 	if (rescan) {
 		ret = capture_snapshot(&scene_groups, NULL, NULL, next != NULL);
@@ -953,8 +960,9 @@ static int replace_scene(struct file *file, struct scene_context *next)
 		stop_game();
 	scene = next;
 	/* A real visible/windowed change invalidates old input/load deadlines too. */
-	frame_policy_scene_full(next ? next->foreground : NULL,
-			   next && next->display_off, next && next->game, ++scene_source_epoch);
+	frame_policy_scene_context(next ? next->foreground : NULL,
+		next && next->display_off, next && next->game, ++scene_source_epoch,
+		next ? next->feedback_deadline_ns : 0);
 	WRITE_ONCE(scene_owner, next ? file : NULL);
 	context_switches++;
 	if (rescan && ret) {
@@ -1052,13 +1060,14 @@ static ssize_t control_write(struct file *file, const char __user *user,
 static ssize_t control_read(struct file *file, char __user *user,
 			    size_t size, loff_t *offset)
 {
-	char stats[1024];
+	char stats[1280];
 	int len;
 
 	mutex_lock(&policy_lock);
 	len = scnprintf(stats, sizeof(stats),
 		"revision=%u\nrules=%u\nvalidated=%u\nleases=%u\npending=%d\nchanged=%ld\nclamped=%ld\nfailed=%ld\ndropped=%ld\n"
-		"profile_wire=1\ncontext_windowed=1\nwire_lines=%u\nstored_rules=%u\nprofiles=%u\nprofile_bindings=%u\n"
+		"profile_wire=1\ncontext_windowed=1\ncontext_feedback_deadline_v1=1\n"
+		"wire_lines=%u\nstored_rules=%u\nprofiles=%u\nprofile_bindings=%u\n"
 		"adaptive=%s\nforeground=%s\ndisplay_off=%u\ncontext_switches=%u\nadapted=%ld\n"
 		"game_tgid=%d\ngame_top=%d,%d,%d\ngame_samples=%u\ngame_finalized=%u\n"
 		"snapshot_capacity=%u\nsnapshot_growths=%u\nscene_group_capacity=%u\n"

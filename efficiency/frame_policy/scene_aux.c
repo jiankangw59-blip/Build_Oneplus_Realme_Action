@@ -545,6 +545,19 @@ const struct fp_scene_aux_options *fp_scene_aux_options(void)
 	return runtime ? &runtime->table->options : NULL;
 }
 
+bool fp_scene_aux_has_feedback(void)
+{
+	u32 profile, cpu;
+
+	if (!runtime)
+		return false;
+	for (profile = 0; profile < runtime->table->profile_count; profile++)
+		for (cpu = 0; cpu < runtime->table->cpu_count; cpu++)
+			if (runtime->table->profiles[profile].cpus[cpu].additive_count)
+				return true;
+	return false;
+}
+
 int fp_scene_aux_core_seed(u32 *enabled_clusters, u32 *retained)
 {
 	const struct fp_scene_aux_cpu *first;

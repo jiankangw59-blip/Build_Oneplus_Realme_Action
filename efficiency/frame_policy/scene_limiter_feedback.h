@@ -178,6 +178,61 @@ static inline bool fp_scene_limiter_input_recent(u64 now_ns, u64 last_input_ns,
 			    now_ns - last_input_ns < window_ns);
 }
 
+/* Do not apply a workload-derived cap to an unproven or starting system. */
+#define FP_SCENE_FEEDBACK_BOOT_NS 180000000000ULL
+#define FP_SCENE_FEEDBACK_SOURCE_LEASE_NS 65000000000ULL
+#define FP_SCENE_FEEDBACK_CONTENTION_NS 200000000ULL
+#define FP_SCENE_FEEDBACK_LEASE_NS 160000000ULL
+#define FP_SCENE_FEEDBACK_SAMPLE_MIN_NS 5000000ULL
+#define FP_SCENE_FEEDBACK_SAMPLE_MAX_NS 250000000ULL
+
+static inline bool fp_scene_feedback_eligible(bool fresh, bool valid, bool off,
+					      bool game, bool inactive, u64 boottime)
+{
+	return fresh && valid && !off && !game && !inactive &&
+		boottime >= FP_SCENE_FEEDBACK_BOOT_NS;
+}
+
+static inline bool fp_scene_feedback_recent_contention(u64 now, u64 last)
+{
+	return last && (last > now || now - last < FP_SCENE_FEEDBACK_CONTENTION_NS);
+}
+
+static inline bool fp_scene_feedback_valid_source(u64 now, u64 deadline)
+{
+	return deadline > now && deadline - now <= FP_SCENE_FEEDBACK_SOURCE_LEASE_NS;
+}
+
+static inline bool fp_scene_feedback_saturated(u32 peak, u32 current_khz)
+{
+	return current_khz && (u64)peak * 5 >= (u64)current_khz * 4;
+}
+
+/* A sampled CPU's cycle throughput is constrained by its previous cap.
+ * Never let significant utilization of the current operating point vote
+ * itself back to that point. Use the hottest CPU, even if the demand estimator
+ * averages this policy or excludes that CPU. Missing and idle samples release
+ * the dynamic restriction. Baseline/thermal QoS continues to apply.
+ */
+static inline u32 fp_scene_feedback_safe_ceiling(u32 estimate, u32 peak, u32 current_khz,
+					       u32 minimum, u32 maximum, bool pressured)
+{
+	u64 headroom;
+	u32 floor;
+
+	if (pressured || !peak || !current_khz || fp_scene_feedback_saturated(peak, current_khz))
+		return maximum;
+	floor = minimum + (maximum - minimum) / 2;
+	headroom = (u64)peak + peak / 4 + !!(peak % 4);
+	if (estimate < floor)
+		estimate = floor;
+	if (headroom >= maximum)
+		return maximum;
+	if (estimate < headroom)
+		estimate = (u32)headroom;
+	return estimate > maximum ? maximum : estimate;
+}
+
 /* Native 5347f8..53487c uses stat_source=1 for the ordinary Scene entry. */
 static inline bool fp_scene_limiter_extended_window(u32 stat_source, bool standby,
 						   bool override_limiter)

@@ -83,6 +83,14 @@ static void fp_test_reset(void)
 	}
 	memset(&scene_core, 0, sizeof(scene_core));
 	test_scene_cpu_sample = NULL;
+	test_scene_boottime = 0;
+	test_scene_pressure = false;
+	test_scene_cur_khz = 0;
+	scene_feedback_context = false;
+	scene_feedback_session = false;
+	scene_feedback_requested = scene_feedback_boot_deferred = false;
+	scene_feedback_block_reason = "disabled";
+	scene_feedback_error = 0;
 	kvfree(game_rules);
 	game_rules = NULL;
 	kvfree(scene_table);
@@ -115,6 +123,10 @@ static void fp_test_reset(void)
 	cancel_work_sync(&scene_work);
 	cancel_delayed_work_sync(&expire_work);
 	cancel_delayed_work_sync(&scene_feedback_deadline);
+	cancel_work_sync(&scene_source_expiry);
+	hrtimer_cancel(&scene_source_timer);
+	cancel_work_sync(&scene_source_expiry);
+	cancel_work_sync(&scene_cap_expiry);
 	if (fp_test_activity_input) {
 		input_unregister_device(fp_test_activity_input);
 		fp_test_activity_input = NULL;

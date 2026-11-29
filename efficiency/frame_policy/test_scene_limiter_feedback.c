@@ -273,6 +273,43 @@ static void test_captured_profile_waveforms(void)
 	assert(rows[0].want[4] == 1860000);
 }
 
+static void test_feedback_safety(void)
+{
+	const u64 ready = FP_SCENE_FEEDBACK_BOOT_NS;
+	const u32 minimum = 384000, maximum = 2400000;
+	u32 cap;
+
+	assert(!fp_scene_feedback_eligible(false, true, false, false, false, ready));
+	assert(!fp_scene_feedback_eligible(true, false, false, false, false, ready));
+	assert(!fp_scene_feedback_eligible(true, true, false, false, false, ready - 1));
+	assert(!fp_scene_feedback_eligible(true, true, true, false, false, ready));
+	assert(!fp_scene_feedback_eligible(true, true, false, true, false, ready));
+	assert(!fp_scene_feedback_eligible(true, true, false, false, true, ready));
+	assert(fp_scene_feedback_eligible(true, true, false, false, false, ready));
+	assert(!fp_scene_feedback_valid_source(ready, 0));
+	assert(!fp_scene_feedback_valid_source(ready, ready));
+	assert(!fp_scene_feedback_valid_source(ready, ready + FP_SCENE_FEEDBACK_SOURCE_LEASE_NS + 1));
+	assert(fp_scene_feedback_valid_source(ready, ready + 1));
+	assert(fp_scene_feedback_valid_source(ready, ready + FP_SCENE_FEEDBACK_SOURCE_LEASE_NS));
+	assert(!fp_scene_feedback_valid_source(ready, UINT64_MAX));
+	assert(!fp_scene_feedback_recent_contention(ready, 0));
+	assert(fp_scene_feedback_recent_contention(ready, ready - FP_SCENE_FEEDBACK_CONTENTION_NS + 1));
+	assert(!fp_scene_feedback_recent_contention(ready, ready - FP_SCENE_FEEDBACK_CONTENTION_NS));
+
+	/* Peak is independent of the blended estimate. This includes a busy
+	 * task on one CPU that the policy's average sees as a small load.
+	 */
+	assert(fp_scene_feedback_safe_ceiling(400000, 800000, 1000000, minimum, maximum, false) == maximum);
+	assert(fp_scene_feedback_safe_ceiling(minimum, minimum, minimum, minimum, maximum, false) == maximum);
+	assert(fp_scene_feedback_safe_ceiling(250000, 250000, 1250000, minimum, maximum, true) == maximum);
+	assert(fp_scene_feedback_safe_ceiling(250000, 0, 1250000, minimum, maximum, false) == maximum);
+	assert(fp_scene_feedback_safe_ceiling(250000, 250000, 0, minimum, maximum, false) == maximum);
+	cap = fp_scene_feedback_safe_ceiling(1200000, 1200000, maximum, minimum, maximum, false);
+	assert(cap == 1500000);
+	assert(fp_scene_feedback_safe_ceiling(cap, cap, cap, minimum, maximum, false) == maximum);
+	assert(fp_scene_feedback_safe_ceiling(250000, 250000, maximum, minimum, maximum, false) == 1392000);
+}
+
 int main(void)
 {
 	test_aggregate();
@@ -283,6 +320,7 @@ int main(void)
 	test_boost_pulses();
 	test_notify();
 	test_captured_profile_waveforms();
-	puts("Scene limiter: CPU exclusions and blend, smoothing, additive margins and source-gated sun cluster hysteresis passed");
+	test_feedback_safety();
+	puts("Scene limiter: waveform and feedback safety checks passed");
 	return 0;
 }

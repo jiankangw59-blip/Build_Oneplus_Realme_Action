@@ -18,6 +18,7 @@ struct scene_context {
 	char visible[VISIBLE_PACKAGES_LEN];
 	char windowed[VISIBLE_PACKAGES_LEN];
 	bool display_off, game;
+	unsigned long long feedback_deadline_ns;
 };
 
 static inline bool scene_wire_char(char c)
@@ -42,10 +43,31 @@ static inline int scene_wire_copy(char *out, size_t capacity, const char *text, 
 	return 0;
 }
 
-/* Legacy foreground/visible/off[/game] and negotiated [.../game/windowed]. */
+static inline int scene_wire_deadline(const char *text, unsigned long long *deadline)
+{
+	unsigned long long value = 0;
+
+	if (!*text)
+		return -EINVAL;
+	for (; *text; text++) {
+		unsigned int digit;
+
+		if (*text < '0' || *text > '9')
+			return -EINVAL;
+		digit = *text - '0';
+		if (value > (~0ULL - digit) / 10)
+			return -EINVAL;
+		value = value * 10 + digit;
+	}
+	*deadline = value;
+	return 0;
+}
+
+/* Legacy context, windowed context, or negotiated windowed context with provenance. */
 static inline int parse_scene_context(char *text, struct scene_context *out)
 {
-	char *fields[5], *at = text;
+	char *fields[6], *at = text;
+	unsigned long long deadline = 0;
 	unsigned int count = 1, i;
 	int error;
 
@@ -56,21 +78,24 @@ static inline int parse_scene_context(char *text, struct scene_context *out)
 			*at = 0; break;
 		}
 		if (*at != '\t') continue;
-		if (count == 5) return -EINVAL;
+		if (count == 6) return -EINVAL;
 		*at = 0; fields[count++] = at + 1;
 	}
 	if (count < 3 || (strcmp(fields[2], "0") && strcmp(fields[2], "1")) ||
-	    (count >= 4 && *fields[3] && strcmp(fields[3], "0") && strcmp(fields[3], "1")))
+	    (count >= 4 && *fields[3] && strcmp(fields[3], "0") && strcmp(fields[3], "1")) ||
+	    (count == 6 && scene_wire_deadline(fields[5], &deadline)))
 		return -EINVAL;
 	memset(out, 0, sizeof(*out));
 	for (i = 0; i < count; i++) {
-		if (i == 2 || i == 3) continue;
+		if (i == 2 || i == 3 || i == 5) continue;
 		error = scene_wire_copy(i == 0 ? out->foreground : i == 1 ? out->visible : out->windowed,
 			i == 0 ? sizeof(out->foreground) : sizeof(out->visible), fields[i], i != 0);
 		if (error) return error;
 	}
 	out->display_off = fields[2][0] == '1';
 	out->game = count >= 4 && fields[3][0] == '1' && out->foreground[0] && !out->display_off;
+	if (out->foreground[0] && !out->display_off && !out->game)
+		out->feedback_deadline_ns = deadline;
 	return 0;
 }
 #endif

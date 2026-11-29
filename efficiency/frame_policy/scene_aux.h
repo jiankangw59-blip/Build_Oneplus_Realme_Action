@@ -36,6 +36,7 @@ const struct fp_scene_aux_profile *fp_scene_aux_current(void);
 const struct fp_scene_aux_profile *fp_scene_aux_for(const char *package,
 		bool game, bool off, bool inactive);
 const struct fp_scene_aux_options *fp_scene_aux_options(void);
+bool fp_scene_aux_has_feedback(void);
 void fp_scene_aux_core_update(u32 active_clusters, bool restore,
 		u64 expected_generation, const u64 *current_generation);
 int fp_scene_aux_core_seed(u32 *enabled_clusters, u32 *retained);

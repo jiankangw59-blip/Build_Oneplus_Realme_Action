@@ -11,14 +11,25 @@
 #include <string.h>
 #include <sys/inotify.h>
 #include <sys/signalfd.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/timerfd.h>
+#include <time.h>
 #include <unistd.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 #include "adaptive_watch.h"
+#include "scene_provenance.h"
 
 #define DEVICE "/dev/ace6_thread_affinity"
+#define SCENE_APP "com.omarea.vtools"
+#define SCENE_APP_DIR "/data/user/0/" SCENE_APP
+#define SCENE_RECORD SCENE_APP_DIR "/files/xiaocaiye_a11y_state"
 #define PACKAGE_SIZE 128
 #define VISIBLE_SIZE 1024
-#define NOTICE_SIZE (PACKAGE_SIZE + 2 * VISIBLE_SIZE + 32)
+#define NOTICE_SIZE (PACKAGE_SIZE + 2 * VISIBLE_SIZE + 64)
 #define SNAPSHOT_EVENTS (IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM)
 
 struct source {
@@ -26,7 +37,172 @@ struct source {
 	const char *name;
 	int watch;
 };
-static bool context_windowed_cap;
+static bool context_windowed_cap, context_feedback_cap;
+static bool feedback_initialized;
+static char current_boot_id[SCENE_BOOT_ID_SIZE];
+static uint64_t current_boot_count;
+static int feedback_timer = -1, producer_watch = -1;
+static struct scene_provenance admitted;
+static struct stat admitted_record;
+
+static bool read_line(const char *path, char *line, size_t capacity)
+{
+	FILE *file = fopen(path, "re");
+	bool ok = file && fgets(line, capacity, file);
+
+	if (file)
+		fclose(file);
+	if (ok)
+		line[strcspn(line, "\r\n")] = '\0';
+	return ok;
+}
+
+static uint64_t read_boot_count_once(void)
+{
+#ifdef __ANDROID__
+	char boot_completed[PROP_VALUE_MAX], line[64];
+	FILE *settings;
+	uint64_t value = 0;
+
+	/* boot-service.sh waits for this before starting the existing watcher. */
+	if (__system_property_get("sys.boot_completed", boot_completed) != 1 ||
+	    strcmp(boot_completed, "1"))
+		return 0;
+	settings = popen("/system/bin/timeout -k 1 2 /system/bin/settings get global boot_count", "r");
+	if (!settings)
+		return 0;
+	if (fgets(line, sizeof(line), settings)) {
+		line[strcspn(line, "\r\n")] = '\0';
+		value = scene_provenance_number(line);
+	}
+	if (pclose(settings) == 0 && value <= INT_MAX)
+		return value;
+#endif
+	return 0;
+}
+
+static void initialize_feedback(void)
+{
+	if (feedback_initialized)
+		return;
+	feedback_initialized = true;
+	if (!read_line("/proc/sys/kernel/random/boot_id", current_boot_id, sizeof(current_boot_id)) ||
+	    !scene_boot_id_valid(current_boot_id))
+		current_boot_id[0] = '\0';
+	current_boot_count = read_boot_count_once();
+	if (current_boot_id[0] || current_boot_count)
+		feedback_timer = timerfd_create(CLOCK_BOOTTIME, TFD_CLOEXEC | TFD_NONBLOCK);
+	if (feedback_timer < 0)
+		fprintf(stderr, "Scene feedback provenance unavailable; static context retained\n");
+	else if (!current_boot_count)
+		fprintf(stderr, "Scene feedback boot count unavailable; matching boot UUID required\n");
+}
+
+static bool scene_producer_matches(pid_t pid, uid_t owner, uint64_t start_ticks)
+{
+	char path[64], line[4096];
+	FILE *status;
+	bool match = false;
+
+	snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
+	if (!read_line(path, line, sizeof(line)) || strcmp(line, SCENE_APP))
+		return false;
+	snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+	if (!read_line(path, line, sizeof(line)) ||
+	    scene_producer_start_ticks(line) != start_ticks)
+		return false;
+	snprintf(path, sizeof(path), "/proc/%d/status", pid);
+	status = fopen(path, "re");
+	if (!status)
+		return false;
+	while (fgets(line, sizeof(line), status)) {
+		unsigned int real, effective, saved, fs;
+
+		if (sscanf(line, "Uid: %u %u %u %u", &real, &effective, &saved, &fs) == 4) {
+			match = real == owner && effective == owner && saved == owner && fs == owner;
+			break;
+		}
+	}
+	fclose(status);
+	return match;
+}
+
+static int scene_live_producer(const struct scene_provenance *stamp, uid_t owner)
+{
+#ifdef SYS_pidfd_open
+	pid_t pid = (pid_t)stamp->pid;
+	struct pollfd probe = { .fd = syscall(SYS_pidfd_open, pid, 0), .events = POLLIN };
+
+	if (probe.fd < 0)
+		return -1;
+	if (scene_producer_matches(pid, owner, stamp->start_ticks) &&
+	    poll(&probe, 1, 0) == 0)
+		return probe.fd;
+	close(probe.fd);
+#endif
+	return -1;
+}
+
+static bool same_record(const struct stat *first, const struct stat *second)
+{
+	return first->st_dev == second->st_dev && first->st_ino == second->st_ino &&
+		first->st_uid == second->st_uid && first->st_size == second->st_size &&
+		first->st_ctim.tv_sec == second->st_ctim.tv_sec &&
+		first->st_ctim.tv_nsec == second->st_ctim.tv_nsec;
+}
+
+static int scene_verify_provenance(const char *path, FILE *file,
+		const struct scene_provenance *stamp, const struct stat *before)
+{
+	struct stat opened, published, app;
+	struct timespec now;
+	bool same_stamp = producer_watch >= 0 && stamp->pid == admitted.pid &&
+		stamp->start_ticks == admitted.start_ticks && stamp->published_ms == admitted.published_ms &&
+		same_record(before, &admitted_record);
+
+	if (feedback_timer < 0 || strcmp(path, SCENE_RECORD) ||
+	    clock_gettime(CLOCK_BOOTTIME, &now) ||
+	    !scene_provenance_fresh(stamp, current_boot_id, current_boot_count,
+		(uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000, same_stamp) ||
+	    (!same_stamp && producer_watch >= 0 && stamp->published_ms <= admitted.published_ms) ||
+	    fstat(fileno(file), &opened) || lstat(path, &published) ||
+	    stat(SCENE_APP_DIR, &app) || !S_ISDIR(app.st_mode) ||
+	    !S_ISREG(published.st_mode) || (published.st_mode & 022) ||
+	    published.st_nlink != 1 || !scene_provenance_owner(stamp, published.st_uid) ||
+	    published.st_uid != app.st_uid || !same_record(before, &opened) ||
+	    !same_record(&opened, &published))
+		return -1;
+	return scene_live_producer(stamp, published.st_uid);
+}
+
+static bool renew_feedback(int producer, const struct scene_provenance *stamp)
+{
+	struct itimerspec duration = {};
+
+	if (producer >= 0 && feedback_timer >= 0) {
+		uint64_t expires = stamp->published_ms + SCENE_FEEDBACK_LEASE_MS;
+		struct timespec now;
+
+		duration.it_value.tv_sec = expires / 1000;
+		duration.it_value.tv_nsec = (expires % 1000) * 1000000;
+		if (clock_gettime(CLOCK_BOOTTIME, &now) ||
+		    (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000 >= expires ||
+		    timerfd_settime(feedback_timer, TFD_TIMER_ABSTIME, &duration, NULL)) {
+			close(producer);
+			producer = -1;
+		}
+	} else if (feedback_timer >= 0) {
+		(void)timerfd_settime(feedback_timer, 0, &duration, NULL);
+	}
+	if (producer_watch >= 0)
+		close(producer_watch);
+	producer_watch = producer;
+	if (producer_watch >= 0)
+		admitted = *stamp;
+	else
+		memset(&admitted, 0, sizeof(admitted));
+	return producer_watch >= 0;
+}
 
 static bool package_name(char dst[PACKAGE_SIZE], const char *value)
 {
@@ -79,19 +255,29 @@ static int visible_packages(char out[VISIBLE_SIZE], char *value)
 }
 
 static int read_scene(const char *path, char foreground[PACKAGE_SIZE], char visible[VISIBLE_SIZE],
-		       char windowed[VISIBLE_SIZE])
+		       char windowed[VISIBLE_SIZE], bool *feedback_fresh)
 {
 	char candidates[3][PACKAGE_SIZE] = {};
 	char line[4096];
 	FILE *file = fopen(path, "re");
+	struct scene_provenance stamp = {};
+	struct stat before = {};
+	int producer = -1;
 	size_t i;
 
+	*feedback_fresh = false;
 	foreground[0] = '\0';
 	visible[0] = '\0';
 	windowed[0] = '\0';
-	if (!file)
+	if (!file) {
+		renew_feedback(-1, NULL);
 		return 0;
+	}
+	if (context_feedback_cap)
+		(void)fstat(fileno(file), &before);
 	while (fgets(line, sizeof(line), file)) {
+		if (context_feedback_cap)
+			scene_provenance_line(&stamp, line);
 		if (!strncmp(line, "scene_foreground_pkg=", 21))
 			package_name(candidates[0], line + 21);
 		else if (!strncmp(line, "focused_pkg=", 12))
@@ -111,11 +297,16 @@ static int read_scene(const char *path, char foreground[PACKAGE_SIZE], char visi
 				break;
 			}
 		}
+		if (context_feedback_cap && foreground[0] && before.st_ino)
+			producer = scene_verify_provenance(path, file, &stamp, &before);
 	} else {
 		visible[0] = '\0';
 		windowed[0] = '\0';
 	}
 	fclose(file);
+	*feedback_fresh = renew_feedback(producer, &stamp);
+	if (*feedback_fresh)
+		admitted_record = before;
 	return 0;
 }
 
@@ -160,20 +351,26 @@ static int submit_context(int ctl, const char *node, const char *brightness, con
 			  char last[NOTICE_SIZE])
 {
 	char foreground[PACKAGE_SIZE], visible[VISIBLE_SIZE], windowed[VISIBLE_SIZE], text[NOTICE_SIZE];
-	bool off;
+	bool off, game, feedback_fresh;
 	int len;
 	ssize_t wrote;
 
-	if (read_scene(node, foreground, visible, windowed))
+	if (read_scene(node, foreground, visible, windowed, &feedback_fresh))
 		return -1;
 	off = display_off(brightness);
+	game = !off && is_scene_game(games, foreground);
+	if (feedback_fresh && (off || game))
+		feedback_fresh = renew_feedback(-1, NULL);
 	len = snprintf(text, sizeof(text), "?context\t%s\t%s\t%d",
 		       foreground[0] ? foreground : "-", visible[0] ? visible : "-",
 		       off);
 	if (games || context_windowed_cap)
-		len += snprintf(text + len, sizeof(text) - len, "\t%d", !off && is_scene_game(games, foreground));
+		len += snprintf(text + len, sizeof(text) - len, "\t%d", game);
 	if (context_windowed_cap)
 		len += snprintf(text + len, sizeof(text) - len, "\t%s", windowed[0] ? windowed : "-");
+	if (context_feedback_cap)
+		len += snprintf(text + len, sizeof(text) - len, "\t%llu", feedback_fresh ?
+			(unsigned long long)(admitted.published_ms + SCENE_FEEDBACK_LEASE_MS) * 1000000 : 0ULL);
 	text[len++] = '\n';
 	text[len] = '\0';
 	if (!strcmp(text, last))
@@ -203,6 +400,10 @@ static int refresh_context(int *ctl, const char *node, const char *brightness, c
 			return -1;
 		features[length] = '\0';
 		context_windowed_cap = strstr(features, "\ncontext_windowed=1\n") != NULL;
+		context_feedback_cap = context_windowed_cap &&
+			strstr(features, "\ncontext_feedback_deadline_v1=1\n") != NULL;
+		if (context_feedback_cap)
+			initialize_feedback();
 	}
 	if (!submit_context(*ctl, node, brightness, games, last)) {
 		if (*deferred)
@@ -218,6 +419,7 @@ static int refresh_context(int *ctl, const char *node, const char *brightness, c
 	/* Drop the previous adaptive scene. The next event supplies a fresh one. */
 	close(*ctl);
 	*ctl = -1;
+	renew_feedback(-1, NULL);
 	last[0] = '\0';
 	*deferred = true;
 	return 0;
@@ -271,7 +473,7 @@ static int read_events(int fd, const struct source *scene, const struct source *
 int watch_context(const char *node, const char *brightness, const char *games)
 {
 	struct source scene = {}, panel = {}, game_list = { .watch = -2 };
-	struct pollfd events[2];
+	struct pollfd events[4];
 	sigset_t signals;
 	char last[NOTICE_SIZE] = "";
 	bool deferred = false;
@@ -303,7 +505,12 @@ int watch_context(const char *node, const char *brightness, const char *games)
 	events[0] = (struct pollfd){ .fd = notification, .events = POLLIN };
 	events[1] = (struct pollfd){ .fd = signal_fd, .events = POLLIN };
 	for (;;) {
-		int ready = poll(events, 2, -1);
+		bool context_dirty = false;
+		int ready;
+
+		events[2] = (struct pollfd){ .fd = feedback_timer, .events = POLLIN };
+		events[3] = (struct pollfd){ .fd = producer_watch, .events = POLLIN };
+		ready = poll(events, 4, -1);
 
 		if (ready < 0 && errno == EINTR)
 			continue;
@@ -320,9 +527,28 @@ int watch_context(const char *node, const char *brightness, const char *games)
 		if (events[0].revents & POLLIN) {
 			int dirty = read_events(notification, &scene, &panel, &game_list, panel_watch);
 
-			if (dirty < 0 || (dirty && refresh_context(&ctl, node, brightness, games, last, &deferred) < 0))
+			if (dirty < 0)
 				goto out;
+			context_dirty = dirty;
 		}
+		if (events[2].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+			close(feedback_timer);
+			feedback_timer = -1;
+			context_dirty = true;
+		} else if (events[2].revents & POLLIN) {
+			uint64_t expirations;
+			ssize_t count = read(feedback_timer, &expirations, sizeof(expirations));
+
+			if (count != (ssize_t)sizeof(expirations) &&
+			    (count >= 0 || (errno != EAGAIN && errno != EINTR))) {
+				close(feedback_timer);
+				feedback_timer = -1;
+			}
+			context_dirty = true;
+		}
+		context_dirty = context_dirty || events[3].revents;
+		if (context_dirty && refresh_context(&ctl, node, brightness, games, last, &deferred) < 0)
+			goto out;
 	}
 out:
 	if (ret)
@@ -333,6 +559,10 @@ out:
 		close(notification);
 	if (signal_fd >= 0)
 		close(signal_fd);
+	if (producer_watch >= 0)
+		close(producer_watch);
+	if (feedback_timer >= 0)
+		close(feedback_timer);
 	free(scene.directory);
 	free(panel.directory);
 	free(game_list.directory);
