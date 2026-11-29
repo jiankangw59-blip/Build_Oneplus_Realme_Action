@@ -1353,7 +1353,8 @@ static void apply_control(struct work_struct *work)
 			goto out;
 		}
 		last_error = add_requests(false);
-		legacy_feedback = !scene_table || fp_scene_uses_feedback(scene_profile, configuration.cpu_count);
+		legacy_feedback = fp_scene_legacy_feedback_allowed(scene_feedback_requested) &&
+			(!scene_table || fp_scene_uses_feedback(scene_profile, configuration.cpu_count));
 		if (!last_error && !display_off && (configuration.flags & FP_CPU) &&
 		    (legacy_feedback || native_scene_feedback())) {
 			error = start_pmus();
@@ -1678,7 +1679,8 @@ static void apply_scene(struct work_struct *work)
 			cpufreq_cpu_put(policy);
 			continue;
 		}
-		if (!native && scene_profile && !scene_profile->cpus[i].margin_count) {
+		if (!native && (!fp_scene_legacy_feedback_allowed(scene_feedback_requested) ||
+				(scene_profile && !scene_profile->cpus[i].margin_count))) {
 			cpufreq_cpu_put(policy);
 			continue;
 		}
