@@ -181,7 +181,11 @@ static void test_scene(void)
 	tasks[11].out_of_scope = true;
 	expect_scene(&old, &next, (const unsigned int[]){1, 2, 4, 5, 12, 13}, 6);
 	expect_scene(&next, &game, (const unsigned int[]){12, 13}, 2);
-	expect_scene(&next, &off, (const unsigned int[]){1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}, 12);
+	/* Screen-off/wake only rescans foreground/visible apps and scene-daemon;
+	 * already-background apps keep identical masks.
+	 */
+	expect_scene(&next, &off, (const unsigned int[]){2, 6, 7, 10, 11, 12, 13}, 7);
+	expect_scene(&off, &next, (const unsigned int[]){2, 6, 7, 10, 11, 12, 13}, 7);
 	expect_scene(&off, NULL, (const unsigned int[]){1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}, 12);
 }
 

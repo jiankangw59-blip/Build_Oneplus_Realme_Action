@@ -28,6 +28,8 @@
 #include "frame_policy.h"
 
 #define MAX_PENDING 4096
+#define PROC_NAME_CACHE_BITS 9
+#define PROC_NAME_CACHE_SIZE (1U << PROC_NAME_CACHE_BITS)
 #define INITIAL_SNAPSHOT 16384
 #define INITIAL_SCENE_GROUPS 512
 #define SNAPSHOT_RETRIES 3
@@ -57,6 +59,7 @@ struct task_event {
 	struct task_struct *task;
 	struct task_struct *parent;
 	bool exit;
+	bool invalidate;
 };
 
 struct game_sample {
@@ -79,7 +82,14 @@ static DECLARE_DELAYED_WORK(game_work, sample_game);
 
 /* All policy swaps and affinity operations share this lock. Tracepoints only queue work. */
 static DEFINE_MUTEX(policy_lock);
-static DEFINE_HASHTABLE(leases, 10);
+static DEFINE_HASHTABLE(leases, 13);
+struct proc_name_entry {
+	pid_t tgid;
+	struct mm_struct *mm;
+	unsigned long arg_start;
+	char name[PROCESS_NAME_LEN];
+};
+static struct proc_name_entry proc_name_cache[PROC_NAME_CACHE_SIZE];
 static struct affinity_policy *policy;
 #ifndef MODULE
 static const struct cred *policy_cred;
@@ -158,6 +168,8 @@ static bool same_affinity(const struct affinity_state *a, const struct affinity_
 static bool process_name(struct task_struct *task, char name[PROCESS_NAME_LEN])
 {
 	struct mm_struct *mm = get_task_mm(task);
+	struct proc_name_entry *entry;
+	pid_t tgid = task_tgid_nr(task);
 	unsigned long start;
 	char *base;
 	int size;
@@ -167,9 +179,17 @@ static bool process_name(struct task_struct *task, char name[PROCESS_NAME_LEN])
 	spin_lock(&mm->arg_lock);
 	start = mm->arg_start;
 	spin_unlock(&mm->arg_lock);
-	mmput(mm);
-	if (!start)
+	if (!start) {
+		mmput(mm);
 		return false;
+	}
+	entry = &proc_name_cache[(unsigned int)tgid & (PROC_NAME_CACHE_SIZE - 1)];
+	if (entry->tgid == tgid && entry->mm == mm && entry->arg_start == start) {
+		memcpy(name, entry->name, PROCESS_NAME_LEN);
+		mmput(mm);
+		return true;
+	}
+	mmput(mm);
 	size = access_process_vm(task, start, name, PROCESS_NAME_LEN - 1, FOLL_FORCE);
 	if (size <= 0)
 		return false;
@@ -177,7 +197,25 @@ static bool process_name(struct task_struct *task, char name[PROCESS_NAME_LEN])
 	base = strrchr(name, '/');
 	if (base)
 		memmove(name, base + 1, strlen(base + 1) + 1);
-	return *name && !strstr(name, "zygote");
+	if (!*name || strstr(name, "zygote"))
+		return false;
+	if (strcmp(name, "<pre-initialized>") && strcmp(name, "main") &&
+	    strncmp(name, "app_process", 11)) {
+		entry->tgid = tgid;
+		entry->mm = mm;
+		entry->arg_start = start;
+		strscpy(entry->name, name, sizeof(entry->name));
+	}
+	return true;
+}
+
+static void invalidate_proc_name(pid_t tgid)
+{
+	struct proc_name_entry *entry =
+		&proc_name_cache[(unsigned int)tgid & (PROC_NAME_CACHE_SIZE - 1)];
+
+	if (entry->tgid == tgid)
+		entry->tgid = 0;
 }
 
 #ifndef MODULE
@@ -583,7 +621,11 @@ static void run_event(struct work_struct *work)
 		lease = find_lease(event->task);
 		if (lease)
 			free_lease(lease);
+		if (task_pid_nr(event->task) == task_tgid_nr(event->task))
+			invalidate_proc_name(task_tgid_nr(event->task));
 	} else if (enabled) {
+		if (event->invalidate)
+			invalidate_proc_name(task_tgid_nr(event->task));
 		apply_task(event->task, event->parent, NULL);
 	}
 	mutex_unlock(&policy_lock);
@@ -595,11 +637,13 @@ static void run_event(struct work_struct *work)
 }
 
 static void queue_event(struct task_struct *task, struct task_struct *parent,
-			bool exit)
+			bool exit, bool invalidate)
 {
 	struct task_event *event;
 
 	if (!READ_ONCE(enabled) || (READ_ONCE(task->flags) & PF_KTHREAD))
+		return;
+	if (!exit && !task_eligible(task))
 		return;
 	if (atomic_inc_return(&pending) > MAX_PENDING)
 		goto drop;
@@ -612,6 +656,7 @@ static void queue_event(struct task_struct *task, struct task_struct *parent,
 	event->task = task;
 	event->parent = parent;
 	event->exit = exit;
+	event->invalidate = invalidate;
 	INIT_WORK(&event->work, run_event);
 	queue_work(affinity_wq, &event->work);
 	return;
@@ -622,31 +667,31 @@ drop:
 
 static void on_fork(void *data, struct task_struct *parent, struct task_struct *task)
 {
-	queue_event(task, parent, false);
+	queue_event(task, parent, false, false);
 }
 
 static void on_rename(void *data, struct task_struct *task, const char *name)
 {
-	queue_event(task, NULL, false);
+	queue_event(task, NULL, false, task_pid_nr(task) == task_tgid_nr(task));
 }
 
 static void on_exec(void *data, struct task_struct *task, pid_t old_pid,
 		    struct linux_binprm *bprm)
 {
 	frame_policy_task_event(task);
-	queue_event(task, NULL, false);
+	queue_event(task, NULL, false, true);
 }
 
 static void on_exit(void *data, struct task_struct *task)
 {
 	frame_policy_task_event(task);
-	queue_event(task, NULL, true);
+	queue_event(task, NULL, true, false);
 }
 
 static void on_cpuset(void *data, struct cgroup_subsys_state *css,
 		      struct task_struct *task)
 {
-	queue_event(task, NULL, false);
+	queue_event(task, NULL, false, false);
 }
 
 static struct {
@@ -681,6 +726,7 @@ static void release_policy(void)
 	stop_game();
 	hash_for_each_safe(leases, bucket, tmp, lease, node)
 		restore_lease(lease);
+	memset(proc_name_cache, 0, sizeof(proc_name_cache));
 	free_policy(policy);
 	policy = NULL;
 #ifndef MODULE
@@ -741,6 +787,13 @@ static enum app_stage current_stage(const struct scene_context *context, const c
 	return context ? scene_stage(context, process) : APP_STATIC;
 }
 
+static enum app_stage effective_stage(const struct scene_context *context, const char *process)
+{
+	enum app_stage stage = current_stage(context, process);
+
+	return stage == APP_DISPLAY_OFF ? APP_BACKGROUND : stage;
+}
+
 static bool scene_affects_process(const struct scene_context *previous,
 				  const struct scene_context *next,
 				  const char *process)
@@ -754,7 +807,7 @@ static bool scene_affects_process(const struct scene_context *previous,
 			(!previous || !next || previous->display_off != next->display_off);
 	was_game = previous && previous->game && !strcmp(previous->foreground, process);
 	is_game = next && next->game && !strcmp(next->foreground, process);
-	return current_stage(previous, process) != current_stage(next, process) ||
+	return effective_stage(previous, process) != effective_stage(next, process) ||
 	       was_game != is_game;
 }
 
@@ -828,8 +881,7 @@ static int capture_snapshot(struct task_snapshot *buffer,
 	unsigned int attempt, collected, estimate = 0;
 	int ret;
 
-	if (!groups_only && grow &&
-	    (!context || !previous || !next || previous->display_off != next->display_off)) {
+	if (!groups_only && grow && (!context || !previous || !next)) {
 		unsigned int threads = current_thread_count();
 
 		estimate = min_t(unsigned int, threads + SNAPSHOT_HEADROOM, PID_MAX_LIMIT);

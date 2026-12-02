@@ -22,7 +22,7 @@ enum thread_role {
 	ROLE_IDLE,
 };
 
-static cpumask_t tiny_cpus, little_cpus, interactive_cpus, background_cpus;
+static cpumask_t tiny_cpus, little_cpus, interactive_cpus;
 static cpumask_t game_top_cpus, game_third_cpus;
 
 static void init_adaptive_masks(void)
@@ -40,8 +40,6 @@ static void init_adaptive_masks(void)
 			cpumask_set_cpu(cpu, &little_cpus);
 		if (index < interactive)
 			cpumask_set_cpu(cpu, &interactive_cpus);
-		if (index < 5)
-			cpumask_set_cpu(cpu, &background_cpus);
 		if (count == 8 && index >= 4)
 			cpumask_set_cpu(cpu, &game_third_cpus);
 		if (count == 8 && index >= 6)
@@ -176,8 +174,11 @@ static const struct cpumask *adaptive_mask(struct task_struct *task, enum app_st
 			return specific ? NULL : &interactive_cpus;
 		return role == ROLE_IDLE && !contains_word(name, "push") ? &tiny_cpus : &little_cpus;
 	}
-	if (role == ROLE_INTERACTIVE && stage == APP_BACKGROUND)
-		return specific ? NULL : &background_cpus;
+	/* Background and display-off share identical masks for ordinary apps so
+	 * screen toggles only rescan foreground/visible apps and scene-daemon.
+	 */
+	if (role == ROLE_INTERACTIVE)
+		return specific ? NULL : &little_cpus;
 	return role <= ROLE_RUNTIME || contains_word(name, "push") ? &little_cpus : &tiny_cpus;
 }
 
