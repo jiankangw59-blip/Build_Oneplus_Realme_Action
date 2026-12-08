@@ -90,6 +90,11 @@ on:
         type: boolean
         default: false
 
+      enable_zygote_fork_bridge:
+        description: "Build the built-in Zygote fork notification bridge (zero-ptrace Zygote)"
+        type: boolean
+        default: false
+
       custom_kernel_suffix:
         description: "✏️ 自定义内核名称- (-开头 留空则默认官方）"
         required: false
@@ -1016,6 +1021,16 @@ jobs:
           done
           python3 efficiency/frame_policy/install_builtin.py --kernel kernel_workspace/common
 
+      - name: Attach built-in Zygote fork bridge
+        if: ${{ inputs.enable_zygote_fork_bridge }}
+        run: |
+          set -euo pipefail
+          cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
+            efficiency/zygote_fork_bridge/test_zfb_ring.c -o "$RUNNER_TEMP/test_zfb_ring"
+          "$RUNNER_TEMP/test_zfb_ring"
+          python3 efficiency/zygote_fork_bridge/test_install_builtin.py
+          python3 efficiency/zygote_fork_bridge/install_builtin.py --kernel kernel_workspace/common
+
       - name: 🔧 Set Kernel name (设置内核名称)
         run: |
           cd kernel_workspace
@@ -1248,6 +1263,13 @@ jobs:
             grep -E '[[:space:]]__initcall__.*_frame_policy_init6$' out/System.map \
               | tee ../preflash/efficiency/frame-policy-initcall.txt
             test -s ../preflash/efficiency/frame-policy-initcall.txt
+          fi
+
+          if [ "${{ inputs.enable_zygote_fork_bridge }}" = true ]; then
+            mkdir -p ../preflash/efficiency
+            grep -E '[[:space:]]zfb_try_prctl$' out/System.map \
+              | tee ../preflash/efficiency/zygote-fork-bridge.txt
+            test -s ../preflash/efficiency/zygote-fork-bridge.txt
           fi
 
           if [ "$EFFICIENCY_PROFILE" != off ]; then
