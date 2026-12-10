@@ -43,5 +43,6 @@ struct zfb_stats {
 #define ZFB_IOC_WATCH_PID   _IOW(ZFB_IOC_MAGIC, 1, __u32)
 #define ZFB_IOC_UNWATCH_PID _IOW(ZFB_IOC_MAGIC, 2, __u32)
 #define ZFB_IOC_GET_STATS   _IOR(ZFB_IOC_MAGIC, 3, struct zfb_stats)
+#define ZFB_IOC_RESUME_PID  _IOW(ZFB_IOC_MAGIC, 4, __u32)
 
 #endif /* _ZFB_UAPI_H */

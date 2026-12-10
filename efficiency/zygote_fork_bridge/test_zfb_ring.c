@@ -88,6 +88,9 @@ static void test_ring_wrap_and_overflow(void)
 
 int main(void)
 {
+	assert(ZFB_IOC_RESUME_PID != ZFB_IOC_WATCH_PID);
+	assert(ZFB_IOC_RESUME_PID != ZFB_IOC_UNWATCH_PID);
+	assert(ZFB_IOC_RESUME_PID != ZFB_IOC_GET_STATS);
 	test_watch_and_unwatch();
 	test_intercept_filter();
 	test_ring_wrap_and_overflow();
