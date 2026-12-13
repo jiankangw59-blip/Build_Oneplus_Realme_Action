@@ -95,7 +95,73 @@ def prepare(args):
         raise ValueError("Expected notice is absent from the selected UI block")
     home.write_text(text[:start] + text[end:].lstrip("\n"), encoding="utf-8", newline="\n")
     client_sources[home_relative] = home
-    build_tag = "selinux-" + pair[:7] + "-links1-ui1"
+    manifest_relative = "manager/app/src/main/AndroidManifest.xml"
+    manifest_path = source / manifest_relative
+    manifest_text = manifest_path.read_text(encoding="utf-8")
+    manifest_removals = (
+        ('    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />\n',
+         "RECEIVE_BOOT_COMPLETED permission changed"),
+        ('\n        android:zygotePreloadName="org.bakasu.bakasu.magica.AppZygotePreload"',
+         "AppZygotePreload attribute changed"),
+        ('\n        <service\n'
+         '            android:name=".magica.MagicaService"\n'
+         '            android:directBootAware="true"\n'
+         '            android:exported="false"\n'
+         '            android:isolatedProcess="true"\n'
+         '            android:useAppZygote="true" />\n',
+         "MagicaService manifest declaration changed"),
+        ('\n        <receiver\n'
+         '            android:name=".magica.BootCompletedReceiver"\n'
+         '            android:directBootAware="true"\n'
+         '            android:enabled="false"\n'
+         '            android:exported="false">\n'
+         '            <intent-filter>\n'
+         '                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />\n'
+         '                <action android:name="android.intent.action.BOOT_COMPLETED" />\n'
+         '            </intent-filter>\n'
+         '            <intent-filter>\n'
+         '                <action android:name="org.bakasu.bakasu.magica.LAUNCH" />\n'
+         '            </intent-filter>\n'
+         '        </receiver>\n',
+         "BootCompletedReceiver manifest declaration changed"),
+    )
+    for target, error_message in manifest_removals:
+        if manifest_text.count(target) != 1:
+            raise ValueError(error_message)
+        manifest_text = manifest_text.replace(target, "", 1)
+    manifest_path.write_text(manifest_text, encoding="utf-8", newline="\n")
+    client_sources[manifest_relative] = manifest_path
+    settings_repo_relative = "manager/app/src/main/java/org/bakasu/bakasu/data/settings/SettingsPlatformRepository.kt"
+    settings_repo = source / settings_repo_relative
+    settings_text = settings_repo.read_text(encoding="utf-8")
+    old_auto_jailbreak = (
+        "    private fun setAutoJailbreak(enabled: Boolean) {\n"
+        "        application.packageManager.setComponentEnabledSetting(\n"
+        "            ComponentName(application, BootCompletedReceiver::class.java),\n"
+        "            if (enabled) {\n"
+        "                PackageManager.COMPONENT_ENABLED_STATE_ENABLED\n"
+        "            } else {\n"
+        "                PackageManager.COMPONENT_ENABLED_STATE_DISABLED\n"
+        "            },\n"
+        "            PackageManager.DONT_KILL_APP,\n"
+        "        )\n"
+        '        settings.putBoolean("auto_jailbreak", enabled)\n'
+        "    }"
+    )
+    if settings_text.count(old_auto_jailbreak) != 1:
+        raise ValueError("SettingsPlatformRepository.setAutoJailbreak changed")
+    new_auto_jailbreak = (
+        "    private fun setAutoJailbreak(enabled: Boolean) {\n"
+        '        settings.putBoolean("auto_jailbreak", false)\n'
+        "    }"
+    )
+    settings_repo.write_text(
+        settings_text.replace(old_auto_jailbreak, new_auto_jailbreak, 1),
+        encoding="utf-8",
+        newline="\n",
+    )
+    client_sources[settings_repo_relative] = settings_repo
+    build_tag = "selinux-" + pair[:7] + "-links1-ui1-nomagica1"
     gradle = source / "manager/build.gradle.kts"
     text = gradle.read_text(encoding="utf-8")
     old = 'extra["managerVersionName"] = getGitDescribe()'
@@ -120,7 +186,11 @@ def prepare(args):
         "build_tag": build_tag,
         "uapi_header_sha256": sha(source / "uapi/ksu.h"),
         "upstream_main_overlay": overlay_record,
-        "client_fixes": ["idempotent-assets-links-v1", "omit-home-unofficial-notice-v1"],
+        "client_fixes": [
+            "idempotent-assets-links-v1",
+            "omit-home-unofficial-notice-v1",
+            "omit-magica-boot-receiver-v1",
+        ],
         "client_source_hashes": {relative: sha(path) for relative, path in client_sources.items()},
         "client_workflow_commit": subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[2], text=True).strip(),
