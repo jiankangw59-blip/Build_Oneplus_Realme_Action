@@ -26,9 +26,9 @@ PROFILE_CHOICES = ("baseline", "kcompressd", "le9uo", *CRYSTAL_PROFILES)
 SDDC_INTEGRITY = {
     "upstream_commit": PIN,
     "source_file": DRIVER + "/sddc/crystal_sddc.c",
-    "source_sha256": "25bbd351f37870a50c4545b9159833db25797f286c6ddb95aec2815c1aabed20",
+    "source_sha256": "11f7313cac25a33cc142077d9fa17496249e615918876b0a7e9ed3b934610a68",
     "patch_sha256": "dea7c0e140926560adbe5fa6a30942c0f3b919c14690de613b49fdaf704e2554",
-    "patched_sha256": "fff0ee495341d0a07d49a9baa715ec0a4d6f63731c0cf0a4d1417d489c85bcb4",
+    "patched_sha256": "88a61af3ad4e39dbbe8d10e5bc195a21e2fee663d6820ec7b7c607adac822d75",
     "new_state_cases": 2, "expected_state_cases": 26, "expected_codec_cases": 6,
     "wire_format_changed": False, "exported_kmi_changed": False, "sddc_zms_native_enabled": False,
 }
@@ -46,7 +46,7 @@ SDDC_STATS = {
         DRIVER + "/sddc/crystal_sddc.c": {
             "original_sha256": SDDC_INTEGRITY["source_sha256"],
             "after_integrity_sha256": SDDC_INTEGRITY["patched_sha256"],
-            "after_stats_sha256": "0e1cbaf3ec0d415900763504ed25500385521efc4ebc7e6d517002c0fc4c8b23",
+            "after_stats_sha256": "6f387699d114caf654c5a6aa688eb7659d06325057d61e2e701eeb482297c5ad",
         },
         DRIVER + "/zram_drv.c": {
             "original_sha256": "2f9d2e37829788ddd77b118ee59358454eb5b3213e86b81b081b28c0ea3dda91",
@@ -61,7 +61,7 @@ SDDC_KUNIT_CONFIG = {
     "target": SDDC_INTEGRITY["source_file"],
     "base_after_integrity_sha256": SDDC_INTEGRITY["patched_sha256"],
     "patch_sha256": "aaaa94ccca0319ba219c144008ced46daed4c912e40e14484b0df1fc957cf5ef",
-    "patched_sha256": "0a049d5db212c109df05a98ce80ceaf53261455479274f0f1f3b7f29cbfab34c",
+    "patched_sha256": "30eb74db9928d0d851098b1a4739ae001f73675a1a92fe2898312ed0d2b26f41",
     "changed_cases": ["crystal_sddc_wb_sparse_state_test", "crystal_sddc_sample_eligibility_test"],
     "production_code_changed": False, "state_cases": 26, "codec_cases": 6, "skipped_cases_added": 0,
 }

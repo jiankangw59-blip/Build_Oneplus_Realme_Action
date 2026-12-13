@@ -2,7 +2,7 @@
   "repository": "https://github.com/Wcoom/oneplus_sm8750_kernel",
   "commit": "13d291aef3d1d9607ad3fa5ff30dc23b2888a3da",
   "files": {
-    "drivers/crystalfrostwork/crystal_hybridswap/sddc/crystal_sddc.c": "25bbd351f37870a50c4545b9159833db25797f286c6ddb95aec2815c1aabed20",
+    "drivers/crystalfrostwork/crystal_hybridswap/sddc/crystal_sddc.c": "11f7313cac25a33cc142077d9fa17496249e615918876b0a7e9ed3b934610a68",
     "drivers/crystalfrostwork/crystal_hybridswap/sddc/crystal_sddc_codec.c": "9394843d7ea78e81d0c8cc0c30954ede50a073685a313e8bf00226a5dc708f4a",
     "drivers/crystalfrostwork/crystal_hybridswap/sddc/crystal_sddc_codec.h": "ce0b93c01bf852de873f4373428dfd370ddd9954ada320ff65b99545fca087fa",
     "drivers/crystalfrostwork/crystal_hybridswap/sddc/crystal_sddc_codec_test.c": "abd77d7881a601290c632fad3f968e3bb85870f14c9ef083ee4233f147de5808",

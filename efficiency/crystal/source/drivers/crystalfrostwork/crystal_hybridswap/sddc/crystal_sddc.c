@@ -2135,14 +2135,14 @@ static bool crystal_sddc_try_delta_from_source(struct crystal_sddc *sddc,
 	if (source->ordinary) {
 		ret = crystal_sddc_hash_stream_page(sddc, workspace->ref_data,
 				source->key.size, source->key.prio,
-				workspace->wire, &source_page_hash);
+				workspace->proof, &source_page_hash);
 		if (ret) {
 			atomic64_inc(&sddc->stats.integrity_hash_failures);
 			source_page_hash = 0;
 		}
 	}
 	ret = crystal_sddc_hash_stream_page(sddc, target_data, target->size,
-			target->prio, workspace->wire, &target_page_hash);
+			target->prio, workspace->proof, &target_page_hash);
 	if (ret) {
 		atomic64_inc(&sddc->stats.integrity_hash_failures);
 		target_page_hash = 0;
