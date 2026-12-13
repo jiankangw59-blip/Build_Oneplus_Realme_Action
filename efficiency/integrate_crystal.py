@@ -81,7 +81,7 @@ ZMS_BIO_PATCH = "zms-flush-worker.patch"
 ZMS_BIO_PATCH_SHA256 = "ccb442b3e3055022d6251f2268201db1755440023bf1547f88dd5c9ff08a2b16"
 ZMS_BIO_SOURCES = {
     DRIVER + "/zms.c": (ZMS_STATS["patched_sha256"],
-                        "928401fd501303d92859095e98867e547ab956c85645b419fa874be60a04ba75"),
+                        "3f4bade521aed274d8d514d58c1dcddec5bbbc265c5d33635558c7e2db2df08d"),
     DRIVER + "/zms.h": ("1f86113461f73d69444e0e60a77186e1cb97c7b6a606c09166536a53fcfd50f5",
                         "f847d0b69ffd15caf5b80ad6633c38fa3696313407286072c0432051ae3d0546"),
 }
