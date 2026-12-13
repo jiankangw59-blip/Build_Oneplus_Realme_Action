@@ -76,6 +76,18 @@ wait_startup() {
     fi
 }
 
+release_cpu0_sysfs_floor() {
+    requires_vendor_post_boot || return 0
+    pol=/sys/devices/system/cpu/cpufreq/policy0
+    if [ -r "$pol/cpuinfo_min_freq" ] && [ -w "$pol/scaling_min_freq" ]; then
+        hw_min=$(cat "$pol/cpuinfo_min_freq" 2>/dev/null)
+        case "$hw_min" in
+            ''|*[!0-9]*) ;;
+            *) printf '%s\n' "$hw_min" > "$pol/scaling_min_freq" 2>/dev/null || true ;;
+        esac
+    fi
+}
+
 run_boot() {
     wait_startup
     command_exit=$?
@@ -89,6 +101,9 @@ run_boot() {
         /system/bin/sh "$module/config.sh" boot
     fi
     command_exit=$?
+    if [ "$command_exit" = 0 ]; then
+        release_cpu0_sysfs_floor
+    fi
     return "$command_exit"
 }
 
