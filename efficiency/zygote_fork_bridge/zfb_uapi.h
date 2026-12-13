@@ -39,10 +39,20 @@ struct zfb_stats {
 	__u32 pending_count;
 };
 
-#define ZFB_IOC_MAGIC       'z'
-#define ZFB_IOC_WATCH_PID   _IOW(ZFB_IOC_MAGIC, 1, __u32)
-#define ZFB_IOC_UNWATCH_PID _IOW(ZFB_IOC_MAGIC, 2, __u32)
-#define ZFB_IOC_GET_STATS   _IOR(ZFB_IOC_MAGIC, 3, struct zfb_stats)
-#define ZFB_IOC_RESUME_PID  _IOW(ZFB_IOC_MAGIC, 4, __u32)
+#define ZFB_IOC_MAGIC             'z'
+#define ZFB_IOC_WATCH_PID         _IOW(ZFB_IOC_MAGIC, 1, __u32)
+#define ZFB_IOC_UNWATCH_PID       _IOW(ZFB_IOC_MAGIC, 2, __u32)
+#define ZFB_IOC_GET_STATS         _IOR(ZFB_IOC_MAGIC, 3, struct zfb_stats)
+#define ZFB_IOC_RESUME_PID        _IOW(ZFB_IOC_MAGIC, 4, __u32)
+#define ZFB_IOC_WATCH_ZYGOTE_EXEC _IOW(ZFB_IOC_MAGIC, 5, __u32)
+
+/*
+ * Event type encoding in zfb_event.parent_pid for sessions with
+ * ZFB_IOC_WATCH_ZYGOTE_EXEC enabled (low 16 bits = event kind,
+ * high 16 bits = task exit_code for ZFB_EV_ZYGOTE_EXIT).
+ */
+#define ZFB_EV_KIND_MASK   0xffffU
+#define ZFB_EV_ZYGOTE_EXEC 1U
+#define ZFB_EV_ZYGOTE_EXIT 2U
 
 #endif /* _ZFB_UAPI_H */

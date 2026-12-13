@@ -91,6 +91,12 @@ int main(void)
 	assert(ZFB_IOC_RESUME_PID != ZFB_IOC_WATCH_PID);
 	assert(ZFB_IOC_RESUME_PID != ZFB_IOC_UNWATCH_PID);
 	assert(ZFB_IOC_RESUME_PID != ZFB_IOC_GET_STATS);
+	assert(ZFB_IOC_WATCH_ZYGOTE_EXEC != ZFB_IOC_WATCH_PID);
+	assert(ZFB_IOC_WATCH_ZYGOTE_EXEC != ZFB_IOC_UNWATCH_PID);
+	assert(ZFB_IOC_WATCH_ZYGOTE_EXEC != ZFB_IOC_GET_STATS);
+	assert(ZFB_IOC_WATCH_ZYGOTE_EXEC != ZFB_IOC_RESUME_PID);
+	assert((ZFB_EV_ZYGOTE_EXEC & ZFB_EV_KIND_MASK) == ZFB_EV_ZYGOTE_EXEC);
+	assert((ZFB_EV_ZYGOTE_EXIT & ZFB_EV_KIND_MASK) == ZFB_EV_ZYGOTE_EXIT);
 	test_watch_and_unwatch();
 	test_intercept_filter();
 	test_ring_wrap_and_overflow();
