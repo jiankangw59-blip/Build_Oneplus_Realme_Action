@@ -52,6 +52,8 @@ static u64 uid_scope_generation;
 
 static bool uid_scope_is_system_server_ctx(void)
 {
+	static const char expected[] = "u:r:system_server:s0";
+	const u32 expected_len = sizeof(expected) - 1;
 	u32 secid = 0;
 	char *secctx = NULL;
 	u32 seclen = 0;
@@ -61,8 +63,13 @@ static bool uid_scope_is_system_server_ctx(void)
 	if (!secid)
 		return false;
 	if (security_secid_to_secctx(secid, &secctx, &seclen) == 0 && secctx) {
-		match = (seclen == sizeof("u:r:system_server:s0") - 1 &&
-			 memcmp(secctx, "u:r:system_server:s0", seclen) == 0);
+		u32 cmp_len = seclen;
+
+		/* SELinux security_sid_to_context() includes the trailing NUL in seclen. */
+		if (cmp_len > 0 && secctx[cmp_len - 1] == '\0')
+			cmp_len--;
+		match = (cmp_len == expected_len &&
+			 memcmp(secctx, expected, expected_len) == 0);
 		security_release_secctx(secctx, seclen);
 	}
 	return match;
