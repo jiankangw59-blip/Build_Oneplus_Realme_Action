@@ -23,7 +23,7 @@
     "patched_files": {
       "Kconfig": "38deaaed8c7c078bff9bef7324e6a089bdb686f89b4383605c331181e238cb3f",
       "Makefile": "0d73962c762d53cbaca73d22639c228a5e370851a69f811eb7ce620bc9cb91f9",
-      "rekernel_binder.c": "4109f5c52a93a7c6252519f45a6fed3892c2ed45b35b50239473b9283a6bd49c",
+      "rekernel_binder.c": "153820525d3aeb591350225385497fc46588699c2e68a5c723452c5005436ed1",
       "rekernel_main.c": "98f93300ffcff80155871e141ee0b223d5a03be3ff4e855a827bc598e101a282"
     }
   }
