@@ -73,7 +73,7 @@
       "cpus": [
         {
           "kHz": [
-            556800,
+            384000,
             1555200
           ],
           "margins": [
@@ -115,7 +115,7 @@
       "cpus": [
         {
           "kHz": [
-            556800,
+            384000,
             1555200
           ],
           "margins": [
@@ -251,7 +251,7 @@
       "cpus": [
         {
           "kHz": [
-            556800,
+            384000,
             1785600
           ],
           "margins": [
@@ -463,5 +463,5 @@
     "excludes",
     "prefer"
   ],
-  "numericProfilesSha256": "546e4c223f73cf047a408220cb60c6a749da48cc17a32e7b6665d9f185a60812"
+  "numericProfilesSha256": "d761eb9ab9b36a29bb4a910f2dfbb44485b7e50db4832fae95f2685f1e088aa9"
 }
