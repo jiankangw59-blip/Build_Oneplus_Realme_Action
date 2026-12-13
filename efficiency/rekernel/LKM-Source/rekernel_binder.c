@@ -79,7 +79,7 @@ static void line_binder_alloc_new_buf_locked(void *data, size_t size, struct bin
 		uid_t target_uid = 0;
 
 		rcu_read_lock();
-		p = find_task_by_pid_ns(alloc->pid, &init_pid_ns);
+		p = pid_task(find_pid_ns(alloc->pid, &init_pid_ns), PIDTYPE_PID);
 		if (p != NULL && line_is_frozen(p)) {
 			notify = true;
 			target_tgid = task_tgid_nr(p);

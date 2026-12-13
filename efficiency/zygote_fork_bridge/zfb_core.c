@@ -24,6 +24,7 @@
 #include <linux/pid_namespace.h>
 #include <linux/poll.h>
 #include <linux/sched.h>
+#include <linux/seqlock.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/task_work.h>
@@ -60,16 +61,19 @@ static DEFINE_MUTEX(zfb_reg_mutex);
 static DEFINE_SPINLOCK(zfb_lock);
 static LIST_HEAD(zfb_sessions);
 static unsigned int zfb_active_sessions;
-static atomic_t zfb_fast_pids[ZFB_FAST_WATCH_MAX];
-static atomic_t zfb_fast_overflow = ATOMIC_INIT(0);
+static seqcount_t zfb_fast_seq = SEQCNT_ZERO(zfb_fast_seq);
+static __u32 zfb_fast_pids[ZFB_FAST_WATCH_MAX];
+static unsigned int zfb_fast_count;
+static bool zfb_fast_overflow;
 
 static void zfb_rebuild_fast_watch_locked(void)
 {
 	struct zfb_session *sess;
 	unsigned int out = 0;
 	unsigned int i;
-	int overflow = 0;
+	bool overflow = false;
 
+	raw_write_seqcount_begin(&zfb_fast_seq);
 	list_for_each_entry(sess, &zfb_sessions, node) {
 		for (i = 0; i < ZFB_MAX_WATCHED; i++) {
 			__u32 pid = sess->ring.watched[i];
@@ -79,7 +83,7 @@ static void zfb_rebuild_fast_watch_locked(void)
 			if (pid == 0)
 				continue;
 			for (j = 0; j < out; j++) {
-				if ((__u32)atomic_read(&zfb_fast_pids[j]) == pid) {
+				if (zfb_fast_pids[j] == pid) {
 					dup = true;
 					break;
 				}
@@ -87,35 +91,47 @@ static void zfb_rebuild_fast_watch_locked(void)
 			if (dup)
 				continue;
 			if (out < ZFB_FAST_WATCH_MAX) {
-				atomic_set(&zfb_fast_pids[out++], (int)pid);
+				WRITE_ONCE(zfb_fast_pids[out], pid);
+				out++;
 			} else {
-				overflow = 1;
+				overflow = true;
 				break;
 			}
 		}
 	}
-	for (i = out; i < ZFB_FAST_WATCH_MAX; i++)
-		atomic_set(&zfb_fast_pids[i], 0);
-	smp_wmb();
-	atomic_set(&zfb_fast_overflow, overflow);
+	WRITE_ONCE(zfb_fast_count, out);
+	WRITE_ONCE(zfb_fast_overflow, overflow);
+	raw_write_seqcount_end(&zfb_fast_seq);
 }
 
-static bool zfb_fast_pid_watched(__u32 parent_tgid)
+static bool zfb_fast_pid_watched(__u32 parent_pid, __u32 parent_tgid)
 {
-	unsigned int i;
+	unsigned int seq;
+	bool matched;
 
-	if (unlikely(atomic_read(&zfb_fast_overflow)))
-		return true;
-	smp_rmb();
-	for (i = 0; i < ZFB_FAST_WATCH_MAX; i++) {
-		__u32 p = (__u32)atomic_read(&zfb_fast_pids[i]);
+	do {
+		unsigned int i, count;
 
-		if (p == 0)
-			break;
-		if (p == parent_tgid)
-			return true;
-	}
-	return false;
+		seq = read_seqcount_begin(&zfb_fast_seq);
+		if (unlikely(READ_ONCE(zfb_fast_overflow))) {
+			matched = true;
+			continue;
+		}
+		count = READ_ONCE(zfb_fast_count);
+		if (count > ZFB_FAST_WATCH_MAX)
+			count = ZFB_FAST_WATCH_MAX;
+		matched = false;
+		for (i = 0; i < count; i++) {
+			__u32 p = READ_ONCE(zfb_fast_pids[i]);
+
+			if (p == parent_tgid || p == parent_pid) {
+				matched = true;
+				break;
+			}
+		}
+	} while (read_seqcount_retry(&zfb_fast_seq, seq));
+
+	return matched;
 }
 
 static void zfb_waiter_free(struct kref *ref)
@@ -169,16 +185,16 @@ static void zfb_on_fork(void *data, struct task_struct *parent,
 	if (task_active_pid_ns(parent) != &init_pid_ns)
 		return;
 
+	parent_pid = (__u32)task_pid_nr(parent);
 	parent_tgid = (__u32)task_tgid_nr(parent);
-	if (likely(!zfb_fast_pid_watched(parent_tgid)))
+	if (likely(!zfb_fast_pid_watched(parent_pid, parent_tgid)))
 		return;
 
-	parent_pid = (__u32)task_pid_nr(parent);
 	child_pid = (__u32)task_pid_nr(child);
 	child_tgid = (__u32)task_tgid_nr(child);
 
-	/* trace_sched_process_fork runs in sleepable kernel_clone() context. */
-	w = kzalloc(sizeof(*w), GFP_KERNEL);
+	/* trace_sched_process_fork runs inside __DO_TRACE() with preemption disabled. */
+	w = kzalloc(sizeof(*w), GFP_ATOMIC);
 
 	spin_lock_irqsave(&zfb_lock, flags);
 	list_for_each_entry(sess, &zfb_sessions, node) {

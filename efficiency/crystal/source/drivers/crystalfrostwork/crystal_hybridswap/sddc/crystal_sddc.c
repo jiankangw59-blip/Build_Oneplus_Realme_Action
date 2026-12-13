@@ -2753,7 +2753,7 @@ void crystal_sddc_destroy(struct zram *zram)
 	flush_workqueue(sddc->free_workqueue);
 	destroy_workqueue(sddc->workqueue);
 	destroy_workqueue(sddc->free_workqueue);
-	bitmap_free(sddc->observe_pending);
+	kvfree(sddc->observe_pending);
 	crystal_sddc_workspace_free(sddc->observe_workspace);
 	vfree(sddc->sample_index);
 	vfree(sddc->exact_index);

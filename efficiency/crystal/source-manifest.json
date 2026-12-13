@@ -12,7 +12,7 @@
     "drivers/crystalfrostwork/crystal_hybridswap/stats.c": "ad2fd1813dbc5652ad5c7b80001df427fdfc8a0c3c0d5b7ff5f32e3cdf5ecfcf",
     "drivers/crystalfrostwork/crystal_hybridswap/zcomp.c": "95c5a57c47c94bc293c2714ac95aa89b92f9469e0c63adcb883f3139b0db0d4d",
     "drivers/crystalfrostwork/crystal_hybridswap/zcomp.h": "4e7b3ac255d57c763e52c4713e7d31150c05508359a258239f7d9788a74950fe",
-    "drivers/crystalfrostwork/crystal_hybridswap/zms.c": "d9a86c41d13a45e744f3c35dd0b239b761293cac358a1cf00a39f12f45eb677f",
+    "drivers/crystalfrostwork/crystal_hybridswap/zms.c": "e3a15a8a0dfc2aa630af97dd6bd861f64f451d0e844f97279dd1927aedf5d949",
     "drivers/crystalfrostwork/crystal_hybridswap/zms.h": "1f86113461f73d69444e0e60a77186e1cb97c7b6a606c09166536a53fcfd50f5",
     "drivers/crystalfrostwork/crystal_hybridswap/zram_bridge.c": "b9a5b9c60a716a17f2ab52e7d8579eb046566749a07f51650d326d744e9ad140",
     "drivers/crystalfrostwork/crystal_hybridswap/zram_drv.c": "2f9d2e37829788ddd77b118ee59358454eb5b3213e86b81b081b28c0ea3dda91",

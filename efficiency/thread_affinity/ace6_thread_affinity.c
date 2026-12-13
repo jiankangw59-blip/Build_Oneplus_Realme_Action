@@ -172,13 +172,17 @@ static bool process_name(struct task_struct *task, char name[PROCESS_NAME_LEN])
 	struct proc_name_entry *entry;
 	pid_t tgid = task_tgid_nr(task);
 	unsigned long start;
+	u64 start_bt;
 	char *base;
 	int size;
 
-	u64 start_bt = task->group_leader ? task->group_leader->start_boottime : task->start_boottime;
-
 	if (!mm)
 		return false;
+	rcu_read_lock();
+	start_bt = (pid_alive(task) && task->group_leader)
+		? task->group_leader->start_boottime
+		: task->start_boottime;
+	rcu_read_unlock();
 	spin_lock(&mm->arg_lock);
 	start = mm->arg_start;
 	spin_unlock(&mm->arg_lock);

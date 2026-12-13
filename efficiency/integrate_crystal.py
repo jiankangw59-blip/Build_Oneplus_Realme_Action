@@ -26,9 +26,9 @@ PROFILE_CHOICES = ("baseline", "kcompressd", "le9uo", *CRYSTAL_PROFILES)
 SDDC_INTEGRITY = {
     "upstream_commit": PIN,
     "source_file": DRIVER + "/sddc/crystal_sddc.c",
-    "source_sha256": "11f7313cac25a33cc142077d9fa17496249e615918876b0a7e9ed3b934610a68",
+    "source_sha256": "e975964d635d04139f86a5e58ff383090c9d825254372430078fc888ac8712c3",
     "patch_sha256": "dea7c0e140926560adbe5fa6a30942c0f3b919c14690de613b49fdaf704e2554",
-    "patched_sha256": "88a61af3ad4e39dbbe8d10e5bc195a21e2fee663d6820ec7b7c607adac822d75",
+    "patched_sha256": "2e7114d360c7e07c1194538b59e1620040b8ed22719fa69689473b3ea3a500e8",
     "new_state_cases": 2, "expected_state_cases": 26, "expected_codec_cases": 6,
     "wire_format_changed": False, "exported_kmi_changed": False, "sddc_zms_native_enabled": False,
 }
@@ -46,7 +46,7 @@ SDDC_STATS = {
         DRIVER + "/sddc/crystal_sddc.c": {
             "original_sha256": SDDC_INTEGRITY["source_sha256"],
             "after_integrity_sha256": SDDC_INTEGRITY["patched_sha256"],
-            "after_stats_sha256": "6f387699d114caf654c5a6aa688eb7659d06325057d61e2e701eeb482297c5ad",
+            "after_stats_sha256": "d55c3114ec9520f12fb5e936c27fedfa356577c41570ca48987985fd20e3785a",
         },
         DRIVER + "/zram_drv.c": {
             "original_sha256": "2f9d2e37829788ddd77b118ee59358454eb5b3213e86b81b081b28c0ea3dda91",
@@ -61,16 +61,16 @@ SDDC_KUNIT_CONFIG = {
     "target": SDDC_INTEGRITY["source_file"],
     "base_after_integrity_sha256": SDDC_INTEGRITY["patched_sha256"],
     "patch_sha256": "aaaa94ccca0319ba219c144008ced46daed4c912e40e14484b0df1fc957cf5ef",
-    "patched_sha256": "30eb74db9928d0d851098b1a4739ae001f73675a1a92fe2898312ed0d2b26f41",
+    "patched_sha256": "0cfe9b5e40637d7a95f6363d19bb10f1ef39115c56445b5df4c9d348d7a8a3a9",
     "changed_cases": ["crystal_sddc_wb_sparse_state_test", "crystal_sddc_sample_eligibility_test"],
     "production_code_changed": False, "state_cases": 26, "codec_cases": 6, "skipped_cases_added": 0,
 }
 
 ZMS_STATS = {
     "source_file": DRIVER + "/zms.c",
-    "source_sha256": "d9a86c41d13a45e744f3c35dd0b239b761293cac358a1cf00a39f12f45eb677f",
+    "source_sha256": "e3a15a8a0dfc2aa630af97dd6bd861f64f451d0e844f97279dd1927aedf5d949",
     "patch_sha256": "7d781a401ff0878e95bf38e71f919541329b15705d621a90538507480fe52754",
-    "patched_sha256": "ee84a04c38cf0cb570c3fc48339ef0fc58c4adce4ab3d8189bc02fe5902495cd",
+    "patched_sha256": "7d17ff5045a3eda87af7d9f304ea7e173321ab41001b8bf3ba11f42b521be153",
     "patch_file": "zms-exact-stats.patch", "fuzz": 0,
     "counter_batch": 32, "external_snapshot_sums_per_cpu_deltas": True,
     "hot_path_watermarks_changed": False, "kmi_layout_changed": False,

@@ -13,9 +13,9 @@
       "after_stats_sha256": "c3565977600b99388a85a0b71cf5114657812d53c40fafa0bac8e143d275c4a5"
     },
     "drivers/crystalfrostwork/crystal_hybridswap/sddc/crystal_sddc.c": {
-      "original_sha256": "11f7313cac25a33cc142077d9fa17496249e615918876b0a7e9ed3b934610a68",
-      "after_integrity_sha256": "88a61af3ad4e39dbbe8d10e5bc195a21e2fee663d6820ec7b7c607adac822d75",
-      "after_stats_sha256": "6f387699d114caf654c5a6aa688eb7659d06325057d61e2e701eeb482297c5ad"
+      "original_sha256": "e975964d635d04139f86a5e58ff383090c9d825254372430078fc888ac8712c3",
+      "after_integrity_sha256": "2e7114d360c7e07c1194538b59e1620040b8ed22719fa69689473b3ea3a500e8",
+      "after_stats_sha256": "d55c3114ec9520f12fb5e936c27fedfa356577c41570ca48987985fd20e3785a"
     },
     "drivers/crystalfrostwork/crystal_hybridswap/zram_drv.c": {
       "original_sha256": "2f9d2e37829788ddd77b118ee59358454eb5b3213e86b81b081b28c0ea3dda91",

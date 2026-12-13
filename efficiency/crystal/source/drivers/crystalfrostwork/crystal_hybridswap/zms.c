@@ -1944,9 +1944,6 @@ struct zms *zms_create(struct block_device *bdev, unsigned long nr_blocks,
 	spin_lock_init(&zms->alloc_lock);
 	INIT_WORK(&zms->free_work, zms_free_workfn);
 	INIT_DELAYED_WORK(&zms->flush_work, zms_flush_workfn);
-	zms->wq = alloc_workqueue("zms-maint", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
-	if (!zms->wq)
-		goto err;
 	zms_init_dirty_watermarks(zms);
 	for (i = 0; i < ARRAY_SIZE(zms->handle_locks); i++)
 		spin_lock_init(&zms->handle_locks[i]);
@@ -1964,6 +1961,10 @@ struct zms *zms_create(struct block_device *bdev, unsigned long nr_blocks,
 		     fullness++)
 			INIT_LIST_HEAD(&zms->classes[i].fullness[fullness]);
 	}
+
+	zms->wq = alloc_workqueue("zms-maint", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
+	if (!zms->wq)
+		goto err;
 
 	if (percpu_counter_init_many(zms->statcounters, 0, GFP_KERNEL,
 				     ZMS_NR_STAT_COUNTERS))
@@ -2615,6 +2616,7 @@ int zms_load_ref(struct zms *zms, unsigned long handle, struct zms_load_ref *ref
 retry:
 	ret = zms_get_handle_ref(zms, handle, &snapshot);
 	if (ret == -EAGAIN) {
+		set_current_state(TASK_UNINTERRUPTIBLE);
 		io_schedule_timeout(1);
 		goto retry;
 	}
