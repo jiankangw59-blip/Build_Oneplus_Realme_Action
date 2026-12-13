@@ -16,8 +16,8 @@ def apply(kernel, bakasu, function, replace_function, require):
     require(layout.count(marker) == 1, "Policy structure changed")
     layout = layout.replace(marker, """\tu32 latest_granting;
 #ifdef CONFIG_KSU_SUSFS
-	const struct selinux_policy *user_query_ids_snapshot;
 	bool user_query_ids_compatible;
+	const struct selinux_policy *user_query_ids_snapshot;
 #endif
 } __randomize_layout;
 

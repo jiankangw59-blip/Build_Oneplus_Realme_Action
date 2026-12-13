@@ -10,17 +10,17 @@
     },
     "patches/e0291b601733f5c4532502fa146aa333b3d5f209.patch": {
       "file": "patches/f2fs-gc-cpu-idle-6.6.118.patch",
-      "sha256": "c0c7dc81a667aac99fd66a2f97270936d14f76c203a0e466859e41566ef9f16e",
+      "sha256": "84a90e304b0c8e7fd76c2150edffbdc94103b754f53306bb68932b7b2b0c1f31",
       "adaptation": "Set SCHED_IDLE at the 6.6.118 F2FS GC thread start."
     },
     "patches/2900e738109db0b1c6105eca24daf4d48869a9cb.patch": {
       "file": "patches/bbrv3-6.6.118.patch",
-      "sha256": "2c753585dc579f07ead676ac8a524a9c5b8f41f6546a742ecd37b0f490a2a801",
+      "sha256": "9a2951bbbcd67897e5ff791f687698a0aaa785c4646e850c9d096a3192e8ab84",
       "adaptation": "Use the original 6.6.118 BBRv3 port from the reviewed series."
     },
     "patches/le9uo-6.6.89.patch": {
       "file": "patches/le9uo-6.6.118.patch",
-      "sha256": "82a15227cce322aff128fe043923ee5f0b74cdf71e8e0fd8a18e8fb8591b1db3",
+      "sha256": "3359d5dd8547e1fae7a295e0fd85be1b215f5a8deea3eba96d8b2b6d5a0d25d4",
       "adaptation": "Preserve proactive_swappiness and all OEM fields; use only the 6.6.118 padding byte after reclaim_idx."
     },
     "patches/cpuidle-refinement-6.6.89.patch": {

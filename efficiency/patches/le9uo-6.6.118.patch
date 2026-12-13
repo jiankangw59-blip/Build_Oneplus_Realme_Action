@@ -236,7 +236,7 @@ diff --git a/mm/mm_init.c b/mm/mm_init.c
  		, K(totalhigh_pages())
  #endif
  		);
-+	printk(KERN_INFO "le9 Unofficial (le9uo) working set protection 1.14 by Masahito Suzuki (forked from hakavlad's original le9 patch)");
++	printk(KERN_INFO "le9 Unofficial (le9uo) working set protection 1.14 by Masahito Suzuki (forked from hakavlad's original le9 patch)\n");
  }
  
  /*
@@ -315,7 +315,7 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
  		nr[lru] = scan;
  	}
  }
-@@ -3375,6 +3412,96 @@
+@@ -3375,6 +3412,98 @@
  
  	/* Also valuable if anon pages can be demoted: */
  	return can_demote(pgdat->node_id, sc);
@@ -328,7 +328,7 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
 +	if (ret || !write)
 +		return ret;
 +
-+	workingset_protection_prev_totalram = 0;
++	WRITE_ONCE(workingset_protection_prev_totalram, 0);
 +
 +	return 0;
 +}
@@ -336,33 +336,34 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
 +static void prepare_workingset_protection(pg_data_t *pgdat, struct scan_control *sc)
 +{
 +	unsigned long node_mem_total;
-+	struct sysinfo i;
++	u8 anon_min, clean_low, clean_min;
 +
-+	if (!(sysctl_workingset_protection)) {
++	if (!READ_ONCE(sysctl_workingset_protection)) {
 +		sc->anon_below_min = 0;
 +		sc->clean_below_low = 0;
 +		sc->clean_below_min = 0;
 +		return;
 +	}
 +
-+	if (likely(sysctl_anon_min_ratio  ||
-+	           sysctl_clean_low_ratio ||
-+		       sysctl_clean_min_ratio)) {
-+#ifdef CONFIG_NUMA
-+		si_meminfo_node(&i, pgdat->node_id);
-+#else //CONFIG_NUMA
-+		si_meminfo(&i);
-+#endif //CONFIG_NUMA
-+		node_mem_total = i.totalram;
++	anon_min = READ_ONCE(sysctl_anon_min_ratio);
++	clean_low = READ_ONCE(sysctl_clean_low_ratio);
++	clean_min = READ_ONCE(sysctl_clean_min_ratio);
 +
-+		if (unlikely(workingset_protection_prev_totalram != node_mem_total)) {
-+			sysctl_anon_min_ratio_kb  =
-+				node_mem_total * sysctl_anon_min_ratio  / 100;
-+			sysctl_clean_low_ratio_kb =
-+				node_mem_total * sysctl_clean_low_ratio / 100;
-+			sysctl_clean_min_ratio_kb =
-+				node_mem_total * sysctl_clean_min_ratio / 100;
-+			workingset_protection_prev_totalram = node_mem_total;
++	if (likely(anon_min || clean_low || clean_min)) {
++#ifdef CONFIG_NUMA
++		node_mem_total = node_present_pages(pgdat->node_id);
++#else
++		node_mem_total = totalram_pages();
++#endif
++
++		if (unlikely(READ_ONCE(workingset_protection_prev_totalram) != node_mem_total)) {
++			WRITE_ONCE(sysctl_anon_min_ratio_kb,
++				node_mem_total * anon_min / 100);
++			WRITE_ONCE(sysctl_clean_low_ratio_kb,
++				node_mem_total * clean_low / 100);
++			WRITE_ONCE(sysctl_clean_min_ratio_kb,
++				node_mem_total * clean_min / 100);
++			WRITE_ONCE(workingset_protection_prev_totalram, node_mem_total);
 +		}
 +	}
 +
@@ -370,7 +371,7 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
 +	 * Check the number of anonymous pages to protect them from
 +	 * reclaiming if their amount is below the specified.
 +	 */
-+	if (sysctl_anon_min_ratio) {
++	if (anon_min) {
 +		unsigned long reclaimable_anon;
 +
 +		reclaimable_anon =
@@ -378,7 +379,7 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
 +			node_page_state(pgdat, NR_INACTIVE_ANON) +
 +			node_page_state(pgdat, NR_ISOLATED_ANON);
 +
-+		sc->anon_below_min = reclaimable_anon < sysctl_anon_min_ratio_kb;
++		sc->anon_below_min = reclaimable_anon < READ_ONCE(sysctl_anon_min_ratio_kb);
 +	} else
 +		sc->anon_below_min = 0;
 +
@@ -386,14 +387,15 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
 +	 * Check the number of clean file pages to protect them from
 +	 * reclaiming if their amount is below the specified.
 +	 */
-+	if (sysctl_clean_low_ratio || sysctl_clean_min_ratio) {
++	if (clean_low || clean_min) {
 +		unsigned long reclaimable_file, dirty, clean;
 +
 +		reclaimable_file =
 +			node_page_state(pgdat, NR_ACTIVE_FILE) +
 +			node_page_state(pgdat, NR_INACTIVE_FILE) +
 +			node_page_state(pgdat, NR_ISOLATED_FILE);
-+		dirty = node_page_state(pgdat, NR_FILE_DIRTY);
++		dirty = node_page_state(pgdat, NR_FILE_DIRTY) +
++			node_page_state(pgdat, NR_WRITEBACK);
 +		/*
 +		 * node_page_state() sum can go out of sync since
 +		 * all the values are not read at once.
@@ -403,8 +405,8 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
 +		else
 +			clean = 0;
 +
-+		sc->clean_below_low = clean < sysctl_clean_low_ratio_kb;
-+		sc->clean_below_min = clean < sysctl_clean_min_ratio_kb;
++		sc->clean_below_low = clean < READ_ONCE(sysctl_clean_low_ratio_kb);
++		sc->clean_below_min = clean < READ_ONCE(sysctl_clean_min_ratio_kb);
 +	} else {
 +		sc->clean_below_low = 0;
 +		sc->clean_below_min = 0;

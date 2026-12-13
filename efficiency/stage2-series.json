@@ -1,7 +1,7 @@
 {
   "kcompressd": {
     "file": "patches/kcompressd-6.6.89.patch",
-    "sha256": "d3f23f9bc2d043490038afd4388e21144e77b6281a61bd2c9b217d8df5ce10c8",
+    "sha256": "06092539eca6c9d47c75dc007d4e579c7af44c3fe3a37da8233c9394242fe3fb",
     "upstream_commit": "45351b52974ca39b6da957e1d62a6b881be190e7",
     "adaptation": "6.6 native synchronous-ZRAM route, CONFIG_ZSWAP=n; nice=19, CPU0-5, READ_ONCE sysctl snapshot, paired native zswap writeback accounting"
   },

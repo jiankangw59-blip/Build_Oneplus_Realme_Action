@@ -75,7 +75,8 @@ static int out_tail(
 	const uint_fast32_t nr_mask = mask(nr_log2);
 	const uint_fast32_t r_log2 = TAG_BITS_MAX - (off_log2 + nr_log2);
 	const uint_fast32_t nr_bytes_now = u_32(in_end - nr0);
-	if (encoded_bytes_min(nr_log2, nr_bytes_now) > u_32(out_end - out_at))
+	if (out_at >= out_end ||
+	    encoded_bytes_min(nr_log2, nr_bytes_now) > (size_t)(out_end - out_at))
 		return LZ4K_STATUS_INCOMPRESSIBLE;
 	if (nr_bytes_now < nr_mask) {
 		/* caller guarantees at least one nr-byte */
@@ -100,9 +101,11 @@ inline static int out_tail2(
 	const uint_fast32_t nr_log2,
 	const uint_fast32_t off_log2)
 {
-	return r == in_end ? (int)(out_at - out) :
-		out_tail(out_at, out_end, out, r, in_end,
-			 nr_log2, off_log2);
+	if (r == in_end)
+		return out_at > out_end ? LZ4K_STATUS_INCOMPRESSIBLE :
+			(int)(out_at - out);
+	return out_tail(out_at, out_end, out, r, in_end,
+			nr_log2, off_log2);
 }
 
 int crystal_lz4kd_out_tail(

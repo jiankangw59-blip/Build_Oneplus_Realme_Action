@@ -3298,14 +3298,14 @@ static int __init crystal_hybridswap_init(void)
 	init_waitqueue_head(&chs.force_swapout_wait);
 	INIT_WORK(&chs.writeback_work, crystal_hybridswap_writeback_workfn);
 	INIT_WORK(&chs.batchin_work, crystal_hybridswap_batchin_workfn);
-	INIT_DELAYED_WORK(&chs.policy_work, crystal_hybridswap_policy_workfn);
+	INIT_DEFERRABLE_WORK(&chs.policy_work, crystal_hybridswap_policy_workfn);
 	crystal_hybridswap_stats_init(&chs.stats);
 
 	atomic_set(&chs.enabled, 0);
 	atomic_set(&chs.core_enabled, 0);
 	atomic_set(&chs.swapd_pause, 0);
 	atomic_set(&chs.dev_life, 0);
-	atomic_set(&chs.loglevel, CHS_LOG_MAX);
+	atomic_set(&chs.loglevel, CHS_LOG_ERR);
 	atomic_set(&chs.erm_avail_buffer_enable,
 		   CHS_ERM_AVAIL_BUFFER_DEFAULT_ENABLE);
 	atomic64_set(&chs.quota_day, CHS_DEFAULT_QUOTA_DAY);

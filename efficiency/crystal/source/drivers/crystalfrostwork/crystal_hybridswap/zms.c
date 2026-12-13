@@ -158,8 +158,10 @@ struct zms {
 	spinlock_t pending_lock;
 	spinlock_t alloc_lock;
 	spinlock_t handle_locks[ZMS_HANDLE_LOCKS];
+	struct workqueue_struct *wq;
 	struct work_struct free_work;
 	struct delayed_work flush_work;
+	unsigned int compact_cursor;
 	atomic64_t physical_read_pages;
 	atomic64_t physical_read_ios;
 	atomic64_t physical_read_failed_pages;
@@ -292,8 +294,8 @@ static void zms_block_finish_releasing(struct zms *zms, struct zms_block *block)
 
 		if (atomic_try_cmpxchg(&block->pin_state, &old, 0)) {
 			wake_up_all(&block->read_wait);
-			if (schedule_free)
-				schedule_work(&zms->free_work);
+			if (schedule_free && zms->wq)
+				queue_work(zms->wq, &zms->free_work);
 			return;
 		}
 	}
@@ -1890,12 +1892,12 @@ static void zms_free_workfn(struct work_struct *work)
 
 static void zms_kick_flush(struct zms *zms)
 {
-	if (!READ_ONCE(zms->ready) || READ_ONCE(zms->destroying))
+	if (!READ_ONCE(zms->ready) || READ_ONCE(zms->destroying) || !zms->wq)
 		return;
 	if (zms_dirty_pages(zms) <= zms->dirty_high_pages)
 		return;
 
-	queue_delayed_work(system_unbound_wq, &zms->flush_work,
+	queue_delayed_work(zms->wq, &zms->flush_work,
 			   msecs_to_jiffies(ZMS_DIRTY_FLUSH_DELAY_MS));
 }
 
@@ -1912,8 +1914,8 @@ static void zms_flush_workfn(struct work_struct *work)
 	ret = zms_flush_to(zms, zms->dirty_low_pages, GFP_NOIO, &io);
 	if ((ret == -EAGAIN || (!ret &&
 	     zms_dirty_pages(zms) > zms->dirty_low_pages)) &&
-	    !READ_ONCE(zms->destroying))
-		queue_delayed_work(system_unbound_wq, &zms->flush_work,
+	    !READ_ONCE(zms->destroying) && zms->wq)
+		queue_delayed_work(zms->wq, &zms->flush_work,
 				   msecs_to_jiffies(ZMS_DIRTY_FLUSH_DELAY_MS));
 }
 
@@ -1942,6 +1944,9 @@ struct zms *zms_create(struct block_device *bdev, unsigned long nr_blocks,
 	spin_lock_init(&zms->alloc_lock);
 	INIT_WORK(&zms->free_work, zms_free_workfn);
 	INIT_DELAYED_WORK(&zms->flush_work, zms_flush_workfn);
+	zms->wq = alloc_workqueue("zms-maint", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
+	if (!zms->wq)
+		goto err;
 	zms_init_dirty_watermarks(zms);
 	for (i = 0; i < ARRAY_SIZE(zms->handle_locks); i++)
 		spin_lock_init(&zms->handle_locks[i]);
@@ -2073,6 +2078,10 @@ void zms_destroy(struct zms *zms)
 	if (READ_ONCE(zms->ready))
 		zms_flush_to(zms, 0, GFP_NOIO, &io);
 	cancel_work_sync(&zms->free_work);
+	if (zms->wq) {
+		destroy_workqueue(zms->wq);
+		zms->wq = NULL;
+	}
 	for (i = 0; i < ARRAY_SIZE(zms->classes); i++) {
 		enum zms_fullness fullness;
 
@@ -2606,7 +2615,7 @@ int zms_load_ref(struct zms *zms, unsigned long handle, struct zms_load_ref *ref
 retry:
 	ret = zms_get_handle_ref(zms, handle, &snapshot);
 	if (ret == -EAGAIN) {
-		cond_resched();
+		io_schedule_timeout(1);
 		goto retry;
 	}
 	if (ret)
@@ -2853,8 +2862,8 @@ void zms_free(struct zms *zms, unsigned long handle)
 		queued = true;
 	}
 	spin_unlock_irqrestore(&zms->pending_lock, flags);
-	if (queued)
-		schedule_work(&zms->free_work);
+	if (queued && zms->wq)
+		queue_work(zms->wq, &zms->free_work);
 }
 
 static int zms_flush_to(struct zms *zms, unsigned long target_pages,
@@ -2925,13 +2934,22 @@ int zms_compact(struct zms *zms, gfp_t gfp, struct zms_io *io)
 	start_time_ms = ktime_to_ms(ktime_get_boottime());
 
 	for (i = 0; i < ARRAY_SIZE(zms->classes); i++) {
-		mutex_lock(&zms->classes[i].lock);
-		ret = zms_compact_class_locked(zms, &zms->classes[i], gfp, io,
+		unsigned int idx = (zms->compact_cursor + i) %
+				   ARRAY_SIZE(zms->classes);
+
+		mutex_lock(&zms->classes[idx].lock);
+		ret = zms_compact_class_locked(zms, &zms->classes[idx], gfp, io,
 					       start_time_ms);
-		mutex_unlock(&zms->classes[i].lock);
+		mutex_unlock(&zms->classes[idx].lock);
+		if (ret == -EAGAIN) {
+			zms->compact_cursor = idx;
+			zms_kick_flush(zms);
+			return ret;
+		}
 		if (ret)
 			return ret;
 	}
+	zms->compact_cursor = 0;
 	return ret;
 }
 

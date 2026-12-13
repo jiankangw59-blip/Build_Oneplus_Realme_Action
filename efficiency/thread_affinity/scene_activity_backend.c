@@ -319,6 +319,16 @@ static void activity_disconnect(struct input_handle *handle)
 		touch_devices -= entry->touch;
 		unreliable_devices -= !entry->reliable;
 		activity_status.devices--;
+		if (!feedback_panel) {
+			struct sab_handle *cand;
+
+			list_for_each_entry(cand, &activity_handles, node) {
+				if (cand->ready && cand->max_x && cand->max_y) {
+					feedback_panel = cand;
+					break;
+				}
+			}
+		}
 		apply_input(SA_RESYNC);
 	}
 	spin_unlock_irqrestore(&activity_lock, flags);
@@ -338,6 +348,7 @@ static void read_counters(struct sa_cpu_counter *samples)
 {
 	unsigned int cpu;
 
+	cpus_read_lock();
 	for_each_possible_cpu(cpu) {
 		struct kernel_cpustat stat;
 		u64 idle, wait, busy;
@@ -358,6 +369,7 @@ static void read_counters(struct sa_cpu_counter *samples)
 			stat.cpustat[CPUTIME_SOFTIRQ] + stat.cpustat[CPUTIME_STEAL];
 		samples[cpu] = (struct sa_cpu_counter){busy + idle + wait, idle + wait, online};
 	}
+	cpus_read_unlock();
 }
 
 static bool load_from_window(u32 *load)

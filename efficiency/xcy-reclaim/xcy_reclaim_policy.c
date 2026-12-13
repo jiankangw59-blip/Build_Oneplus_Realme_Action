@@ -1,4 +1,5 @@
 #include <linux/capability.h>
+#include <linux/compat.h>
 #include <linux/cred.h>
 #include <linux/file.h>
 #include <linux/fs.h>
@@ -480,6 +481,7 @@ int xcy_reclaim_policy_get(struct xcy_reclaim_protection *protection, u64 *grace
 		error = -ESTALE;
 	revert_creds(previous);
 	if (!error) {
+		policy->scene.view.current_game = protection->current_game;
 		scene_changed(&policy->scene);
 		protection->visible = policy->scene.view.visible;
 		protection->active = policy->scene.view.active;
@@ -575,6 +577,9 @@ static const struct file_operations xcy_policy_fops = {
 	.open = nonseekable_open,
 	.write = xcy_policy_write,
 	.unlocked_ioctl = xcy_policy_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = compat_ptr_ioctl,
+#endif
 	.llseek = no_llseek,
 };
 

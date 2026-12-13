@@ -19,8 +19,10 @@
 #include <linux/jump_label.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
+#include <linux/percpu.h>
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
+#include <linux/security.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
@@ -43,35 +45,53 @@ DEFINE_STATIC_KEY_FALSE(uid_scope_active_key);
 
 static DEFINE_MUTEX(uid_scope_write_lock);
 static struct uid_scope_snapshot __rcu *uid_scope_current;
-static atomic64_t uid_scope_hits = ATOMIC64_INIT(0);
+static DEFINE_PER_CPU(u64, uid_scope_hits);
 static u64 uid_scope_generation;
+
+static bool uid_scope_is_system_server_ctx(void)
+{
+	u32 secid = 0;
+	char *secctx = NULL;
+	u32 seclen = 0;
+	bool match = false;
+
+	security_current_getsecid_subj(&secid);
+	if (!secid)
+		return false;
+	if (security_secid_to_secctx(secid, &secctx, &seclen) == 0 && secctx) {
+		match = (seclen == sizeof("u:r:system_server:s0") - 1 &&
+			 memcmp(secctx, "u:r:system_server:s0", seclen) == 0);
+		security_release_secctx(secctx, seclen);
+	}
+	return match;
+}
 
 static bool uid_scope_is_authorized(void)
 {
 	const struct cred *cred = current_cred();
+	char comm[TASK_COMM_LEN];
 
 	if (uid_eq(cred->uid, GLOBAL_ROOT_UID) && capable(CAP_SYS_ADMIN))
 		return true;
 
 	if (current_user_ns() == &init_user_ns &&
 	    from_kuid(&init_user_ns, cred->uid) == 1000U &&
-	    from_kuid(&init_user_ns, cred->euid) == 1000U &&
-	    strncmp(current->group_leader->comm, "system_server",
-		    TASK_COMM_LEN) == 0)
-		return true;
+	    from_kuid(&init_user_ns, cred->euid) == 1000U) {
+		get_task_comm(comm, current->group_leader);
+		if (strncmp(comm, "system_server", TASK_COMM_LEN) == 0 &&
+		    uid_scope_is_system_server_ctx())
+			return true;
+	}
 
 	return false;
 }
 
-/*
- * Caller must hold rcu_read_lock() (guaranteed by sys_getpriority,
- * sys_setpriority, sys_ioprio_get, and sys_ioprio_set).
- */
 bool __uid_scope_is_hidden(kuid_t caller_kuid, kuid_t target_kuid)
 {
 	struct uid_scope_snapshot *snap;
 	u32 caller_uid;
 	u32 target_uid;
+	bool hidden = false;
 
 	if (!uid_valid(caller_kuid) || !uid_valid(target_kuid) ||
 	    uid_eq(caller_kuid, target_kuid))
@@ -83,17 +103,17 @@ bool __uid_scope_is_hidden(kuid_t caller_kuid, kuid_t target_kuid)
 	    target_uid < UID_SCOPE_MIN_APP_UID)
 		return false;
 
+	rcu_read_lock();
 	snap = rcu_dereference(uid_scope_current);
-	if (unlikely(!snap))
-		return false;
-
-	if (uid_scope_lookup_raw(snap->callers, snap->caller_count,
+	if (likely(snap) &&
+	    uid_scope_lookup_raw(snap->callers, snap->caller_count,
 				 snap->targets, caller_uid, target_uid)) {
-		atomic64_inc(&uid_scope_hits);
-		return true;
+		this_cpu_inc(uid_scope_hits);
+		hidden = true;
 	}
+	rcu_read_unlock();
 
-	return false;
+	return hidden;
 }
 
 static long uid_scope_cmd_clear(void)
@@ -104,7 +124,7 @@ static long uid_scope_cmd_clear(void)
 	old = rcu_dereference_protected(uid_scope_current,
 					lockdep_is_held(&uid_scope_write_lock));
 	rcu_assign_pointer(uid_scope_current, NULL);
-	uid_scope_generation++;
+	WRITE_ONCE(uid_scope_generation, uid_scope_generation + 1);
 	if (old)
 		static_branch_disable(&uid_scope_active_key);
 	mutex_unlock(&uid_scope_write_lock);
@@ -164,7 +184,8 @@ static long uid_scope_cmd_set_table(const void __user *user_ptr)
 	mutex_lock(&uid_scope_write_lock);
 	old = rcu_dereference_protected(uid_scope_current,
 					lockdep_is_held(&uid_scope_write_lock));
-	snap->generation = ++uid_scope_generation;
+	snap->generation = uid_scope_generation + 1;
+	WRITE_ONCE(uid_scope_generation, snap->generation);
 	rcu_assign_pointer(uid_scope_current, snap);
 	if (!old)
 		static_branch_enable(&uid_scope_active_key);
@@ -182,13 +203,18 @@ static long uid_scope_cmd_get_stats(void __user *user_ptr)
 {
 	struct uid_scope_stats st;
 	struct uid_scope_snapshot *snap;
+	u64 hits = 0;
+	int cpu;
 
 	if (!user_ptr)
 		return -EINVAL;
 
+	for_each_possible_cpu(cpu)
+		hits += READ_ONCE(per_cpu(uid_scope_hits, cpu));
+
 	memset(&st, 0, sizeof(st));
 	st.abi_version = UID_SCOPE_ABI_VERSION;
-	st.hits = (u64)atomic64_read(&uid_scope_hits);
+	st.hits = hits;
 
 	rcu_read_lock();
 	snap = rcu_dereference(uid_scope_current);
@@ -218,6 +244,9 @@ long uid_scope_try_prctl(int option, unsigned long arg2, unsigned long arg3,
 		return -ENOSYS;
 	if (!uid_scope_is_authorized())
 		return -ENOSYS;
+
+	if (arg4 > U32_MAX)
+		return -EINVAL;
 
 	switch ((u32)arg4) {
 	case UID_SCOPE_CMD_PING:

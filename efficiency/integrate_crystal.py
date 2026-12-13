@@ -26,9 +26,9 @@ PROFILE_CHOICES = ("baseline", "kcompressd", "le9uo", *CRYSTAL_PROFILES)
 SDDC_INTEGRITY = {
     "upstream_commit": PIN,
     "source_file": DRIVER + "/sddc/crystal_sddc.c",
-    "source_sha256": "7f0b3dc9c0cc9a0ce54d3aa5dbc05aac2bb464f7778969281112981055a9af2d",
+    "source_sha256": "25bbd351f37870a50c4545b9159833db25797f286c6ddb95aec2815c1aabed20",
     "patch_sha256": "dea7c0e140926560adbe5fa6a30942c0f3b919c14690de613b49fdaf704e2554",
-    "patched_sha256": "e51140d12d447b21dc61101f819ad764a60d84ca949c8956a9a55f8095f6aa05",
+    "patched_sha256": "fff0ee495341d0a07d49a9baa715ec0a4d6f63731c0cf0a4d1417d489c85bcb4",
     "new_state_cases": 2, "expected_state_cases": 26, "expected_codec_cases": 6,
     "wire_format_changed": False, "exported_kmi_changed": False, "sddc_zms_native_enabled": False,
 }
@@ -46,31 +46,31 @@ SDDC_STATS = {
         DRIVER + "/sddc/crystal_sddc.c": {
             "original_sha256": SDDC_INTEGRITY["source_sha256"],
             "after_integrity_sha256": SDDC_INTEGRITY["patched_sha256"],
-            "after_stats_sha256": "ed2e2a521865eced8bffac5629b5d1d72bb0e44f69ce19a90f3fddc2fd4f58a8",
+            "after_stats_sha256": "0e1cbaf3ec0d415900763504ed25500385521efc4ebc7e6d517002c0fc4c8b23",
         },
         DRIVER + "/zram_drv.c": {
-            "original_sha256": "5cb90c2b52919a5b115c5fd32c3fce750ca49b0d1a42f788e692ec62b1e02ea3",
-            "after_integrity_sha256": "5cb90c2b52919a5b115c5fd32c3fce750ca49b0d1a42f788e692ec62b1e02ea3",
-            "after_stats_sha256": "997e92108bec7237d314f5c95eed31a2f60c18625e42e17f669e0808867112f9",
+            "original_sha256": "2f9d2e37829788ddd77b118ee59358454eb5b3213e86b81b081b28c0ea3dda91",
+            "after_integrity_sha256": "2f9d2e37829788ddd77b118ee59358454eb5b3213e86b81b081b28c0ea3dda91",
+            "after_stats_sha256": "b202c549e072ed13a7983d2104f7ca70f2af4b170ff9cefb6536dc8ba0a59b7a",
         },
     },
     "read_only_stats_export": True, "wire_format_changed": False, "global_kmi_changed": False,
 }
-STATS_PLATFORM_DRIVER_SHA256 = "b4931a77ad29f7d11d5b1d915054e0464077fe696925f793775559a22d03585a"
+STATS_PLATFORM_DRIVER_SHA256 = "ba164510d0e8b0a395ce2b9bc1a771bdc0f2c263320e336345b1974b4307a284"
 SDDC_KUNIT_CONFIG = {
     "target": SDDC_INTEGRITY["source_file"],
     "base_after_integrity_sha256": SDDC_INTEGRITY["patched_sha256"],
     "patch_sha256": "aaaa94ccca0319ba219c144008ced46daed4c912e40e14484b0df1fc957cf5ef",
-    "patched_sha256": "d724c9abf6c85f214b8840af739855376bd78810b45c92b56e5bb705f59977b3",
+    "patched_sha256": "0a049d5db212c109df05a98ce80ceaf53261455479274f0f1f3b7f29cbfab34c",
     "changed_cases": ["crystal_sddc_wb_sparse_state_test", "crystal_sddc_sample_eligibility_test"],
     "production_code_changed": False, "state_cases": 26, "codec_cases": 6, "skipped_cases_added": 0,
 }
 
 ZMS_STATS = {
     "source_file": DRIVER + "/zms.c",
-    "source_sha256": "e3f6b60165558ac29c591a55bcc3ab21c11ee6162ae0095ebb3d78ecdc7a11a8",
+    "source_sha256": "d9a86c41d13a45e744f3c35dd0b239b761293cac358a1cf00a39f12f45eb677f",
     "patch_sha256": "7d781a401ff0878e95bf38e71f919541329b15705d621a90538507480fe52754",
-    "patched_sha256": "8a7bde34007ab6a2eeba579db38235188f19e2e263f5afe54fd1a39a1ea4e8b6",
+    "patched_sha256": "ee84a04c38cf0cb570c3fc48339ef0fc58c4adce4ab3d8189bc02fe5902495cd",
     "patch_file": "zms-exact-stats.patch", "fuzz": 0,
     "counter_batch": 32, "external_snapshot_sums_per_cpu_deltas": True,
     "hot_path_watermarks_changed": False, "kmi_layout_changed": False,
@@ -78,17 +78,17 @@ ZMS_STATS = {
 
 
 ZMS_BIO_PATCH = "zms-flush-worker.patch"
-ZMS_BIO_PATCH_SHA256 = "ed8a6b757a4d57516447ca62cdc07174bfa51f63da9309c89160835e2572af50"
+ZMS_BIO_PATCH_SHA256 = "ccb442b3e3055022d6251f2268201db1755440023bf1547f88dd5c9ff08a2b16"
 ZMS_BIO_SOURCES = {
     DRIVER + "/zms.c": (ZMS_STATS["patched_sha256"],
-                        "fe5b0aff43571edd912f83d08f827079a3841296fcb02e1e10ba43dae66cbb86"),
+                        "928401fd501303d92859095e98867e547ab956c85645b419fa874be60a04ba75"),
     DRIVER + "/zms.h": ("1f86113461f73d69444e0e60a77186e1cb97c7b6a606c09166536a53fcfd50f5",
                         "f847d0b69ffd15caf5b80ad6633c38fa3696313407286072c0432051ae3d0546"),
 }
-ZMS_BIO_BASE_DRIVER = ("fc8aee06660e3203c7bbc4bb8cf9e917613b72bf76889e64f4d5fd34345954a3",
-                       "cfee97447ff5aadc555ab60e032973f8784029bd774979c3fb340369d34f3eef")
+ZMS_BIO_BASE_DRIVER = ("0fdc516b28c3ef9de44f752ffd0dc72cee76c751f8f1b813b0d53edf11320893",
+                       "7bc370af2cc8526c227035dd228806a220e8fd50f141a62dca1738a9ba8808e9")
 ZMS_BIO_COMBINED_DRIVER = (STATS_PLATFORM_DRIVER_SHA256,
-                           "eb42023c35777cfc7921a2da824073d67311f31d92e51c3bd05b8db2678dc19e")
+                           "8667ff714851258f61de414336d77fe9222f375adfab84f7c7d8d22e23da3a19")
 
 
 def zms_bio_patch_policy(profile):
@@ -301,10 +301,11 @@ def crystal_configuration(profile):
         "CRYSTAL_HYBRIDSWAP_ERM_AVAIL_BUFFER_DEFAULT_ON",
     ]}
     values.update({name: "y" for name in [
-        "ZSMALLOC", "CRYPTO_LZ4KD", "ARM64_4K_PAGES", "CRYSTAL_HYBRIDSWAP",
+        "ZSMALLOC", "ARM64_4K_PAGES", "CRYSTAL_HYBRIDSWAP",
         "CRYSTAL_HYBRIDSWAP_ZRAM_WRITEBACK", "CRYSTAL_HYBRIDSWAP_ZRAM_TRACK_ENTRY_ACTIME",
     ]})
     values.update({
+        "CRYPTO_LZ4KD": "n" if settings["sddc"] else "y",
         "CRYSTAL_HYBRIDSWAP_SDDC": "y" if settings["sddc"] else "n",
         "CRYSTAL_HYBRIDSWAP_SDDC_LZ4KD": "y" if settings["sddc"] else "n",
         "CRYSTAL_HYBRIDSWAP_SDDC_KUNIT_TEST": "y" if settings["kunit"] else "n",

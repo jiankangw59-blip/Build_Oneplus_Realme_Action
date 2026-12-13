@@ -3304,66 +3304,29 @@ index 146792cd26fed..2bd17a8ae7569 100644
  BTF_ID_FLAGS(func, bbr_set_state)
  #endif
  #endif
-@@ -1174,21 +2444,55 @@ static const struct btf_kfunc_id_set tcp_bbr_kfunc_set = {
+@@ -1174,21 +2444,20 @@ static const struct btf_kfunc_id_set tcp_bbr_kfunc_set = {
  	.set   = &tcp_bbr_check_kfunc_ids,
  };
  
-+static struct proc_dir_entry *bbr_proc_entry;
-+
-+static ssize_t bbr_version_read(struct file *file, char __user *buf,
-+				 size_t count, loff_t *ppos)
-+{
-+	static const char version_str[] = __stringify(BBR_VERSION);
-+
-+	return simple_read_from_buffer(buf, count, ppos, version_str,
-+				       sizeof(version_str) - 1);
-+}
-+
-+static const struct proc_ops bbr_version_fops = {
-+	.proc_read = bbr_version_read,
-+};
-+
  static int __init bbr_register(void)
  {
  	int ret;
  
 -	BUILD_BUG_ON(sizeof(struct bbr) > ICSK_CA_PRIV_SIZE);
-+	bbr_proc_entry = proc_create("bbr_version", 0444, NULL,
-+				     &bbr_version_fops);
-+	if (!bbr_proc_entry) {
-+		pr_err("failed to create /proc/bbr_version\n");
-+		return -ENOMEM;
-+	}
-+
-+	pr_info("/proc/bbr_version created, version: %d\n", BBR_VERSION);
  
  	ret = register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS, &tcp_bbr_kfunc_set);
  	if (ret < 0)
--		return ret;
--	return tcp_register_congestion_control(&tcp_bbr_cong_ops);
-+		goto err_remove_proc;
-+
-+	ret = tcp_register_congestion_control(&tcp_bbr_cong_ops);
-+	if (ret < 0)
-+		goto err_remove_proc;
-+
-+	return 0;
-+
-+err_remove_proc:
-+	proc_remove(bbr_proc_entry);
-+	bbr_proc_entry = NULL;
-+	return ret;
+ 		return ret;
+ 	return tcp_register_congestion_control(&tcp_bbr_cong_ops);
  }
  
  static void __exit bbr_unregister(void)
  {
  	tcp_unregister_congestion_control(&tcp_bbr_cong_ops);
-+	proc_remove(bbr_proc_entry);
-+	bbr_proc_entry = NULL;
  }
  
  module_init(bbr_register);
-@@ -1198,5 +2502,12 @@ MODULE_AUTHOR("Van Jacobson <vanj@google.com>");
+@@ -1198,5 +2467,12 @@ MODULE_AUTHOR("Van Jacobson <vanj@google.com>");
  MODULE_AUTHOR("Neal Cardwell <ncardwell@google.com>");
  MODULE_AUTHOR("Yuchung Cheng <ycheng@google.com>");
  MODULE_AUTHOR("Soheil Hassas Yeganeh <soheil@google.com>");

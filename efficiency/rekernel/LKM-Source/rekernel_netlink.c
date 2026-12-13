@@ -40,7 +40,8 @@ static struct genl_family rekernel_genl_family;
 
 bool rekernel_netlink_ready(void)
 {
-	return rekernel_genl_registered;
+	return rekernel_genl_registered &&
+	       genl_has_listeners(&rekernel_genl_family, &init_net, 0);
 }
 
 /* user -> kernel: add a uid to the network monitor hashmap. */
@@ -110,12 +111,14 @@ static const struct nla_policy rekernel_genl_policy[REKERNEL_A_MAX + 1] = {
 
 static const struct genl_ops rekernel_genl_ops[] = {
 	{
-		.cmd  = REKERNEL_C_ADD_MONITOR_NET,
-		.doit = rekernel_genl_add_monitor_net,
+		.cmd   = REKERNEL_C_ADD_MONITOR_NET,
+		.flags = GENL_ADMIN_PERM,
+		.doit  = rekernel_genl_add_monitor_net,
 	},
 	{
-		.cmd  = REKERNEL_C_DEL_MONITOR_NET,
-		.doit = rekernel_genl_del_monitor_net,
+		.cmd   = REKERNEL_C_DEL_MONITOR_NET,
+		.flags = GENL_ADMIN_PERM,
+		.doit  = rekernel_genl_del_monitor_net,
 	},
 	{
 		.cmd  = REKERNEL_C_GET_VERSION,
@@ -124,7 +127,10 @@ static const struct genl_ops rekernel_genl_ops[] = {
 };
 
 static const struct genl_multicast_group rekernel_genl_mcgrps[] = {
-	{ .name = REKERNEL_GENL_MCGRP_NAME },
+	{
+		.name  = REKERNEL_GENL_MCGRP_NAME,
+		.flags = GENL_MCAST_CAP_NET_ADMIN,
+	},
 };
 
 static struct genl_family rekernel_genl_family = {
@@ -168,13 +174,13 @@ int sendMessage(char *packet_buffer, uint16_t len)
 
     socket_buffer = genlmsg_new(nla_total_size(len), GFP_ATOMIC);
     if (!socket_buffer) {
-        pr_err("genlmsg alloc failure!\n");
+        pr_err_ratelimited("genlmsg alloc failure!\n");
         return LINE_ERROR;
     }
 
     msg_head = genlmsg_put(socket_buffer, 0, 0, &rekernel_genl_family, 0, REKERNEL_C_EVENT);
     if (msg_head == NULL) {
-        pr_err("genlmsg_put failure!\n");
+        pr_err_ratelimited("genlmsg_put failure!\n");
         nlmsg_free(socket_buffer);
         return LINE_ERROR;
     }
@@ -190,7 +196,7 @@ int sendMessage(char *packet_buffer, uint16_t len)
     /* genlmsg_multicast consumes socket_buffer; -ESRCH only means "no listeners". */
     rc = genlmsg_multicast(&rekernel_genl_family, socket_buffer, 0, 0, GFP_ATOMIC);
     if (rc && rc != -ESRCH) {
-        pr_err("genlmsg_multicast failed, rc=%d\n", rc);
+        pr_err_ratelimited("genlmsg_multicast failed, rc=%d\n", rc);
         return LINE_ERROR;
     }
 

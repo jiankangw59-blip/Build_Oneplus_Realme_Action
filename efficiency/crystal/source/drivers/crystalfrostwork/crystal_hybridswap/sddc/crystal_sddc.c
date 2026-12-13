@@ -2084,20 +2084,6 @@ static bool crystal_sddc_try_delta_from_source(struct crystal_sddc *sddc,
 			goto allocation_failed;
 	}
 
-	ret = crystal_sddc_hash_stream_page(sddc, workspace->ref_data,
-			source->key.size, source->key.prio, workspace->wire,
-			&source_page_hash);
-	if (ret) {
-		atomic64_inc(&sddc->stats.integrity_hash_failures);
-		source_page_hash = 0;
-	}
-	ret = crystal_sddc_hash_stream_page(sddc, target_data, target->size,
-			target->prio, workspace->wire, &target_page_hash);
-	if (ret) {
-		atomic64_inc(&sddc->stats.integrity_hash_failures);
-		target_page_hash = 0;
-	}
-
 	out_limit = target->size - sizeof(header);
 	zstrm = zcomp_stream_get(sddc->zram->comps[target->prio]);
 	if (!zstrm)
@@ -2111,6 +2097,13 @@ static bool crystal_sddc_try_delta_from_source(struct crystal_sddc *sddc,
 		delta = NULL;
 	zcomp_stream_put(sddc->zram->comps[target->prio]);
 	if (!delta) {
+		atomic64_inc(&sddc->stats.delta_no_gain);
+		goto out;
+	}
+
+	wire_size = sizeof(header) + delta_len;
+	if (zs_lookup_class_index(sddc->zram->mem_pool, wire_size) >=
+	    zs_lookup_class_index(sddc->zram->mem_pool, target->size)) {
 		atomic64_inc(&sddc->stats.delta_no_gain);
 		goto out;
 	}
@@ -2139,11 +2132,20 @@ static bool crystal_sddc_try_delta_from_source(struct crystal_sddc *sddc,
 		}
 	}
 
-	wire_size = sizeof(header) + delta_len;
-	if (zs_lookup_class_index(sddc->zram->mem_pool, wire_size) >=
-	    zs_lookup_class_index(sddc->zram->mem_pool, target->size)) {
-		atomic64_inc(&sddc->stats.delta_no_gain);
-		goto out;
+	if (source->ordinary) {
+		ret = crystal_sddc_hash_stream_page(sddc, workspace->ref_data,
+				source->key.size, source->key.prio,
+				workspace->wire, &source_page_hash);
+		if (ret) {
+			atomic64_inc(&sddc->stats.integrity_hash_failures);
+			source_page_hash = 0;
+		}
+	}
+	ret = crystal_sddc_hash_stream_page(sddc, target_data, target->size,
+			target->prio, workspace->wire, &target_page_hash);
+	if (ret) {
+		atomic64_inc(&sddc->stats.integrity_hash_failures);
+		target_page_hash = 0;
 	}
 	handle = zs_malloc(sddc->zram->mem_pool, wire_size,
 			GFP_NOIO | __GFP_HIGHMEM | __GFP_MOVABLE | __GFP_CMA);
@@ -2591,8 +2593,10 @@ int crystal_sddc_create(struct zram *zram, unsigned long nr_pages)
 
 	sddc->mutation_seq = vzalloc(array_size(nr_pages,
 						sizeof(*sddc->mutation_seq)));
-	sddc->observe_pending = bitmap_zalloc((unsigned int)nr_pages,
-						 GFP_KERNEL | __GFP_NOWARN);
+	sddc->observe_pending = kvzalloc(
+			array_size(BITS_TO_LONGS(nr_pages),
+				   sizeof(unsigned long)),
+			GFP_KERNEL | __GFP_NOWARN);
 	sddc->exact_index = vzalloc(array_size(CRYSTAL_SDDC_HASH_BUCKETS,
 					       sizeof(*sddc->exact_index)));
 	sddc->sample_index = vzalloc(array_size(CRYSTAL_SDDC_HASH_BUCKETS,
@@ -2633,7 +2637,7 @@ fail:
 	if (sddc->workqueue)
 		destroy_workqueue(sddc->workqueue);
 	crystal_sddc_workspace_free(sddc->observe_workspace);
-	bitmap_free(sddc->observe_pending);
+	kvfree(sddc->observe_pending);
 	vfree(sddc->sample_index);
 	vfree(sddc->exact_index);
 	vfree(sddc->mutation_seq);
@@ -5091,15 +5095,16 @@ void crystal_sddc_zram_ref_account(struct zram *zram, u64 memcg_id,
 		size_t size, bool add)
 {
 	struct zram_memcg_stats_entry *entry;
+	unsigned long flags;
 
 	if (!memcg_id || !size)
 		return;
 
-	spin_lock(&zram->memcg_stats_lock);
+	spin_lock_irqsave(&zram->memcg_stats_lock, flags);
 	entry = zram_memcg_stats_find_locked(zram, memcg_id);
 	if (entry)
 		zram_memcg_stats_update(&entry->zram_compressed_size, size, add);
-	spin_unlock(&zram->memcg_stats_lock);
+	spin_unlock_irqrestore(&zram->memcg_stats_lock, flags);
 }
 
 bool crystal_sddc_zram_memory_limit_ok(struct zram *zram)

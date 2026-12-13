@@ -38,6 +38,9 @@ if ! printf '2\n' > /proc/sys/net/ipv4/tcp_ecn; then
     exit 1
 fi
 after_ecn=$(cat /proc/sys/net/ipv4/tcp_ecn 2>/dev/null)
-[ "$after_ecn" = 2 ] || exit 1
+if [ "$after_ecn" != 2 ]; then
+    printf 'status=failed\nreason=tcp-ecn-readback\nactual=%s\n' "$after_ecn" > "$STATE_DIR/policy.state"
+    exit 1
+fi
 printf 'status=applied\nmodel=%s\nworkqueue_mask_before=%s\nworkqueue_mask_after=%s\ntcp_ecn_before=%s\ntcp_ecn_after=%s\n' \
     "$model" "$before_mask" "$after_mask" "$before_ecn" "$after_ecn" > "$STATE_DIR/policy.state"

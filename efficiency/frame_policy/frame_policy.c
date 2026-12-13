@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Frame events and Scene frequency requests. All arithmetic is integer based. */
 #include <linux/capability.h>
+#include <linux/compat.h>
 #include <linux/cred.h>
 #include <linux/ctype.h>
 #include <linux/cpu.h>
@@ -426,13 +427,36 @@ static bool active_scene_feedback_configured(void)
 	return false;
 }
 
-static int start_pmus(void)
+static int init_cpu_pmu_locked(unsigned int cpu)
 {
 	struct perf_event_attr attr = {
 		.type = PERF_TYPE_HARDWARE,
 		.size = sizeof(attr),
 		.config = PERF_COUNT_HW_CPU_CYCLES,
 	};
+	struct fp_pmu *sample = &pmus[cpu];
+
+	if (sample->cycles || !cpu_online(cpu))
+		return 0;
+#if IS_ENABLED(CONFIG_FRAME_POLICY_KUNIT_TEST)
+	if (test_scene_cpu_sample)
+		return 0; /* The real production PMU reader is replaced only by this fixture. */
+#endif
+	sample->cycles = perf_event_create_kernel_counter(&attr, cpu, NULL, NULL, NULL);
+	if (IS_ERR(sample->cycles)) {
+		int err = PTR_ERR(sample->cycles);
+
+		sample->cycles = NULL;
+		return err == -ENODEV ? 0 : err;
+	}
+	sample->count = perf_event_read_value(sample->cycles, &sample->enabled,
+					     &sample->running);
+	sample->timestamp = ktime_get_ns();
+	return 0;
+}
+
+static int start_pmus(void)
+{
 	unsigned int cpu, i;
 	unsigned long flags;
 	int error;
@@ -440,6 +464,7 @@ static int start_pmus(void)
 	pmus = kcalloc(nr_cpu_ids, sizeof(*pmus), GFP_KERNEL);
 	if (!pmus)
 		return -ENOMEM;
+	cpus_read_lock();
 	for (i = 0; i < configuration.cpu_count; i++) {
 		struct cpufreq_policy *policy;
 		const struct fp_scene_aux_cpu *native = native_scene_cpu(i);
@@ -452,33 +477,19 @@ static int start_pmus(void)
 			fp_scene_limiter_extended_window(options->stat_source, display_off, false));
 		policy = cpufreq_cpu_get(configuration.cpus[i].cpu);
 
-		if (!policy) {
-			error = -ENODEV;
-			goto fail;
-		}
+		if (!policy)
+			continue;
 		for_each_cpu(cpu, policy->related_cpus) {
-			struct fp_pmu *sample = &pmus[cpu];
-
-			if (sample->cycles || !cpu_online(cpu))
-				continue;
-#if IS_ENABLED(CONFIG_FRAME_POLICY_KUNIT_TEST)
-			if (test_scene_cpu_sample)
-				continue; /* The real production PMU reader is replaced only by this fixture. */
-#endif
-			attr.config = PERF_COUNT_HW_CPU_CYCLES;
-			sample->cycles = perf_event_create_kernel_counter(&attr, cpu, NULL, NULL, NULL);
-			if (IS_ERR(sample->cycles)) {
-				error = PTR_ERR(sample->cycles);
-				sample->cycles = NULL;
+			error = init_cpu_pmu_locked(cpu);
+			if (error) {
 				cpufreq_cpu_put(policy);
+				cpus_read_unlock();
 				goto fail;
 			}
-			sample->count = perf_event_read_value(sample->cycles, &sample->enabled,
-							     &sample->running);
-			sample->timestamp = ktime_get_ns();
 		}
 		cpufreq_cpu_put(policy);
 	}
+	cpus_read_unlock();
 	/* Original 0x6a23c0 core manager is reused across app/activity changes.
 	 * Its blend map, retained count and demand ring survive these changes.
 	 * Replacing the actual typed snapshot resets it explicitly below.
@@ -1119,14 +1130,20 @@ static int start_game(void)
 	if (IS_ERR(target)) {
 		error = PTR_ERR(target);
 		target = NULL;
+		if (error == -EAGAIN) {
+			if (policy_wq)
+				queue_work(policy_wq, &control_work);
+			return 0;
+		}
 		return error;
 	}
 	if (!target)
 		return 0; /* The process exec event will retry this transition. */
 	target_mm = get_task_mm(target);
 	if (!target_mm) {
-		error = -ESRCH;
-		goto fail;
+		put_task_struct(target);
+		target = NULL;
+		return 0; /* Transient exit race; retry on next exec/control event. */
 	}
 	probe_file = filp_open("/system/lib64/libgui.so", O_RDONLY | O_LARGEFILE, 0);
 	if (IS_ERR(probe_file)) {
@@ -1368,7 +1385,7 @@ static void apply_control(struct work_struct *work)
 		}
 		if (last_error)
 			remove_requests();
-		scene_active = !last_error;
+		WRITE_ONCE(scene_active, !last_error);
 	}
 	if (epoch != READ_ONCE(generation)) {
 		stop_game();
@@ -1433,12 +1450,18 @@ static void scene_switch(void *data, bool preempt, struct task_struct *previous,
 		WRITE_ONCE(sample->contention_at, now);
 	}
 	if (READ_ONCE(scene_sched_events.watch_kswapd)) {
-		spin_lock_irqsave(&frame_lock, flags);
-		pulse = fp_scene_event_sched_switch(&scene_sched_events, scene_activity_epoch, now,
-			scene_panel_peak,
-			(READ_ONCE(previous->flags) & PF_KTHREAD) && !strcmp(previous->comm, "kswapd0"),
-			(READ_ONCE(next->flags) & PF_KTHREAD) && !strcmp(next->comm, "kswapd0"));
-		spin_unlock_irqrestore(&frame_lock, flags);
+		bool prev_kswapd = (READ_ONCE(previous->flags) & PF_KTHREAD) &&
+				   !strcmp(previous->comm, "kswapd0");
+		bool next_kswapd = (READ_ONCE(next->flags) & PF_KTHREAD) &&
+				   !strcmp(next->comm, "kswapd0");
+
+		if (unlikely(prev_kswapd || next_kswapd ||
+			     READ_ONCE(scene_sched_events.kswapd.running_ns))) {
+			spin_lock_irqsave(&frame_lock, flags);
+			pulse = fp_scene_event_sched_switch(&scene_sched_events, scene_activity_epoch, now,
+				scene_panel_peak, prev_kswapd, next_kswapd);
+			spin_unlock_irqrestore(&frame_lock, flags);
+		}
 	}
 	due = atomic64_read(&next_scene_sample);
 	if (contention || pulse || (now >= due &&
@@ -1641,6 +1664,9 @@ static void apply_scene(struct work_struct *work)
 			}
 #endif
 			if (!sample->cycles) {
+				cpus_read_lock();
+				init_cpu_pmu_locked(cpu);
+				cpus_read_unlock();
 				complete = false;
 				continue;
 			}
@@ -1861,9 +1887,14 @@ static void game_switch(void *data, bool preempt, struct task_struct *previous,
 	    !READ_ONCE(sample->running))
 		return;
 	spin_lock_irqsave(&frame_lock, flags);
-	if (!game_active || !game_cpus || applied_generation != generation)
+	if (!game_cpus)
 		goto out;
 	sample = &game_cpus[raw_smp_processor_id()];
+	if (!game_active || applied_generation != generation) {
+		if (sample->running == previous)
+			sample->running = NULL;
+		goto out;
+	}
 	if (sample->running == previous) {
 		runtime = READ_ONCE(previous->se.sum_exec_runtime);
 		if (runtime >= sample->running_runtime)
@@ -2489,7 +2520,7 @@ void frame_policy_task_event(struct task_struct *task)
 
 	if (!READ_ONCE(configured))
 		return;
-	if (READ_ONCE(task->flags) & PF_EXITING) {
+	if (READ_ONCE(game_active) && (READ_ONCE(task->flags) & PF_EXITING)) {
 		struct dma_fence *pending_fence = NULL;
 
 		spin_lock_irqsave(&frame_lock, flags);
@@ -2948,7 +2979,7 @@ static long policy_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	return error;
 }
 
-#define FP_STATUS_SIZE 4096
+#define FP_STATUS_SIZE 8192
 
 static int format_policy_status(char *status, size_t capacity, const struct sab_status *activity)
 {
@@ -3081,7 +3112,9 @@ static ssize_t policy_read(struct file *file, char __user *data, size_t size, lo
 static const struct file_operations policy_ops = {
 	.owner = THIS_MODULE,
 	.unlocked_ioctl = policy_ioctl,
-	.compat_ioctl = policy_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = compat_ptr_ioctl,
+#endif
 	.read = policy_read,
 	.llseek = no_llseek,
 };

@@ -146,9 +146,9 @@ noinline void security_prepare_user_policy(struct selinux_policy *policy)
 	policy->user_query_ids_snapshot = snapshot;
 	if (snapshot && security_user_policy_ids_match(&snapshot->policydb, &policy->policydb))
 		policy->user_query_ids_compatible = true;
-	pr_notice("SELinux user-policy prepared: generation=%u ids_compatible=%u snapshot=%p snapshot_generation=%u\n",
-		  policy->latest_granting, policy->user_query_ids_compatible, snapshot,
-		  snapshot ? snapshot->latest_granting : 0);
+	pr_debug("SELinux user-policy prepared: generation=%u ids_compatible=%u snapshot=%p snapshot_generation=%u\n",
+		 policy->latest_granting, policy->user_query_ids_compatible, snapshot,
+		 snapshot ? snapshot->latest_granting : 0);
 }
 
 static noinline bool security_user_ids_compatible(struct selinux_policy *live,
@@ -186,8 +186,8 @@ noinline void security_prepare_user_policy_reuse(struct selinux_policy *policy,
 			goto full;
 	}
 	policy->user_query_ids_compatible = true;
-	pr_notice("SELinux user-policy reused: generation=%u previous_generation=%u snapshot=%p\n",
-		  policy->latest_granting, previous->latest_granting, snapshot);
+	pr_debug("SELinux user-policy reused: generation=%u previous_generation=%u snapshot=%p\n",
+		 policy->latest_granting, previous->latest_granting, snapshot);
 	return;
 full:
 	security_prepare_user_policy(policy);
@@ -198,7 +198,9 @@ static bool security_user_context_valid(struct policydb *snapshot, struct contex
 	struct type_datum *type;
 
 	/* policydb_context_isvalid bounds-checks user/role/type and MLS before indexing. */
-	if (context->len || !policydb_context_isvalid(snapshot, context))
+	if (context->len || !context->type ||
+	    context->type > snapshot->p_types.nprim ||
+	    !policydb_context_isvalid(snapshot, context))
 		return false;
 	type = snapshot->type_val_to_struct[context->type - 1];
 	return type && !type->attribute;
@@ -295,6 +297,8 @@ static noinline void security_compute_av_user_mapped(struct selinux_policy *live
 	struct av_decision decision;
 	const char *name;
 
+	if (source->len || target->len)
+		return;
 	if (security_project_context(live, snapshot, source, &scontext))
 		return;
 	if (security_project_context(live, snapshot, target, &tcontext))

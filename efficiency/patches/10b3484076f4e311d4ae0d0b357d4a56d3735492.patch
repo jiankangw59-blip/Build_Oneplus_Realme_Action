@@ -54,8 +54,8 @@ index 51977bc8edb1..c6c3ae5df90c 100755
 +			 * situation where other nodes might have plenty of
 +			 * available memory.
 +			 */
-+			 if (gfp_mask & __GFP_THISNODE)
-+			 goto nopage;
++			if (IS_ENABLED(CONFIG_NUMA) && (gfp_mask & __GFP_THISNODE))
++				goto nopage;
 +
  			/*
  			 * Looks like reclaim/compaction is worth trying, but

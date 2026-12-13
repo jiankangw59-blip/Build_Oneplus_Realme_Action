@@ -11,9 +11,11 @@
 #include <linux/netfilter_ipv4.h>
 #include <linux/netfilter_ipv6.h>
 #include <linux/hashtable.h>
+#include <linux/jump_label.h>
 #include <linux/slab.h>
 #include <linux/mutex.h>
 #include <linux/rculist.h>
+#include <net/net_namespace.h>
 #include <net/sock.h>
 #include <net/ip.h>
 #include <net/ipv6.h>
@@ -43,15 +45,21 @@ static bool net_uid_monitored(uid_t uid)
 	return false;
 }
 
+#define REKERNEL_NET_UID_MAX 2048
+static DEFINE_STATIC_KEY_FALSE(rekernel_net_active);
+static unsigned int rekernel_net_uid_count;
+
 /* add a uid to the monitor map (no-op if already present). Caller must NOT hold the mutex. */
 void net_uid_add(uid_t uid)
 {
 	mutex_lock(&rekernel_net_uid_mutex);
-	if (!net_uid_monitored(uid)) {
+	if (!net_uid_monitored(uid) && rekernel_net_uid_count < REKERNEL_NET_UID_MAX) {
 		struct uid_info *entry = kmalloc(sizeof(*entry), GFP_KERNEL);
 		if (entry) {
 			entry->uid = uid;
 			hash_add_rcu(rekernel_net_uid_map, &entry->hnode, uid);
+			if (rekernel_net_uid_count++ == 0)
+				static_branch_enable(&rekernel_net_active);
 		}
 	}
 	mutex_unlock(&rekernel_net_uid_mutex);
@@ -67,6 +75,8 @@ void net_uid_del(uid_t uid)
 		if (entry->uid == uid) {
 			hash_del_rcu(&entry->hnode);
 			kfree_rcu(entry, rcu);
+			if (rekernel_net_uid_count > 0 && --rekernel_net_uid_count == 0)
+				static_branch_disable(&rekernel_net_active);
 			break;
 		}
 	}
@@ -75,10 +85,9 @@ void net_uid_del(uid_t uid)
 
 static inline uid_t line_sock2uid(struct sock *sk)
 {
-	if (sk && sk->sk_socket)
-		return SOCK_INODE(sk->sk_socket)->i_uid.val;
-	else
+	if (!sk)
 		return 0;
+	return from_kuid_munged(&init_user_ns, sk->sk_uid);
 }
 
 static unsigned int rekernel_pkg_ipv4_ipv6_in(void *priv, struct sk_buff *socket_buffer,
@@ -93,6 +102,9 @@ static unsigned int rekernel_pkg_ipv4_ipv6_in(void *priv, struct sk_buff *socket
   struct tcphdr *th;
   int data_len = 0;
   bool monitored;
+
+  if (!static_branch_unlikely(&rekernel_net_active))
+   return NF_ACCEPT;
 
   if (!socket_buffer || !socket_buffer->len || !state)
    return NF_ACCEPT;
@@ -115,6 +127,9 @@ static unsigned int rekernel_pkg_ipv4_ipv6_in(void *priv, struct sk_buff *socket
   monitored = net_uid_monitored(uid);
   rcu_read_unlock();
   if (!monitored) return NF_ACCEPT;
+
+  if (!pskb_may_pull(socket_buffer, 1))
+   return NF_ACCEPT;
 
   if (ip_hdr(socket_buffer)->version == 4) {
    struct iphdr *iph4;
@@ -171,7 +186,10 @@ static unsigned int rekernel_pkg_ipv4_ipv6_in(void *priv, struct sk_buff *socket
   if (rekernel_netlink_ready()) {
    char binder_kmsg[PACKET_SIZE];
    int len;
-   if (ip_hdr(socket_buffer)->version == 4) {
+   if (!pskb_may_pull(socket_buffer, 1))
+   return NF_ACCEPT;
+
+  if (ip_hdr(socket_buffer)->version == 4) {
     len = scnprintf(binder_kmsg, sizeof(binder_kmsg), "type=Network,target=%d,proto=ipv4,data_len=%d;", uid, data_len);
 #if IS_ENABLED(CONFIG_IPV6)
    } else if (ip_hdr(socket_buffer)->version == 6) {
@@ -204,45 +222,51 @@ static struct nf_hook_ops rekernel_nf_ops[] = {
 #endif
 };
 
+static int __net_init rekernel_net_init(struct net *net)
+{
+	return nf_register_net_hooks(net, rekernel_nf_ops, ARRAY_SIZE(rekernel_nf_ops));
+}
+
+static void __net_exit rekernel_net_exit(struct net *net)
+{
+	nf_unregister_net_hooks(net, rekernel_nf_ops, ARRAY_SIZE(rekernel_nf_ops));
+}
+
+static struct pernet_operations rekernel_net_ops = {
+	.init = rekernel_net_init,
+	.exit = rekernel_net_exit,
+};
+
 void unregister_netfilter(void)
 {
-	struct net *net;
 	struct uid_info *entry;
 	struct hlist_node *tmp;
 	int bkt;
 
-	rtnl_lock();
-	for_each_net(net) {
-		nf_unregister_net_hooks(net, rekernel_nf_ops, ARRAY_SIZE(rekernel_nf_ops));
-	}
-	rtnl_unlock();
+	unregister_pernet_subsys(&rekernel_net_ops);
 
-	synchronize_rcu();
+	mutex_lock(&rekernel_net_uid_mutex);
 	hash_for_each_safe(rekernel_net_uid_map, bkt, tmp, entry, hnode) {
-		hash_del(&entry->hnode);
-		kfree(entry);
+		hash_del_rcu(&entry->hnode);
+		kfree_rcu(entry, rcu);
 	}
+	if (rekernel_net_uid_count > 0) {
+		rekernel_net_uid_count = 0;
+		static_branch_disable(&rekernel_net_active);
+	}
+	mutex_unlock(&rekernel_net_uid_mutex);
+	synchronize_rcu();
 }
 
 int register_netfilter(void)
 {
-	int rc = LINE_SUCCESS;
-	struct net *net = NULL;
+	int rc;
 
 	hash_init(rekernel_net_uid_map);
 
-	rtnl_lock();
-	for_each_net(net) {
-		rc = nf_register_net_hooks(net, rekernel_nf_ops, ARRAY_SIZE(rekernel_nf_ops));
-		if (rc != LINE_SUCCESS) {
-			pr_err("register netfilter hooks failed, rc=%d\n", rc);
-			break;
-		}
-	}
-	rtnl_unlock();
-
+	rc = register_pernet_subsys(&rekernel_net_ops);
 	if (rc != LINE_SUCCESS) {
-		unregister_netfilter();
+		pr_err("register pernet netfilter hooks failed, rc=%d\n", rc);
 		return LINE_ERROR;
 	}
 

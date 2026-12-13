@@ -169,6 +169,8 @@ def verify(kernel, report, profile="baseline"):
     required += ["CONFIG_ZRAM=y", "CONFIG_ZSMALLOC=y"]
     if profile in CRYSTAL_PROFILES:
         required = [line for line in required if not line.startswith("CONFIG_ZRAM")]
+        if CRYSTAL_PROFILES[profile]["sddc"]:
+            required = [line for line in required if line != "CONFIG_CRYPTO_LZ4KD=y"]
     missing = [line for line in required if line not in actual]
     if profile in CRYSTAL_PROFILES:
         missing.extend(crystal_configuration_errors(actual, profile))
@@ -187,7 +189,7 @@ def verify(kernel, report, profile="baseline"):
         if "# CONFIG_ZSWAP is not set" not in actual:
             missing.append("Kcompressd 6.6 native route requires CONFIG_ZSWAP=n")
         page_io = (kernel / "mm/page_io.c").read_text(encoding="utf-8")
-        for marker in ["set_user_nice(current, 19)", "if (cpu < 6)", "READ_ONCE(vm_kcompressd)"]:
+        for marker in ["set_user_nice(current, 5)", "if (cpu < 6)", "READ_ONCE(vm_kcompressd)"]:
             if marker not in page_io:
                 missing.append("Kcompressd runtime policy: " + marker)
     if profile in CRYSTAL_PROFILES:
@@ -215,7 +217,7 @@ def verify(kernel, report, profile="baseline"):
         # Check compiler flags rather than comments or compiler feature probes.
         if re.search(r"^KBUILD_CFLAGS\s*\+?=.*-O3", (kernel / "Makefile").read_text(encoding="utf-8"), re.M):
             selected.append("KBUILD_CFLAGS uses -O3")
-    if "-O3" in (kernel / "lib/lz4kd/Makefile").read_text(encoding="utf-8"):
+    if "CONFIG_CRYPTO_LZ4KD=y" in actual and "-O3" in (kernel / "lib/lz4kd/Makefile").read_text(encoding="utf-8"):
         selected.append("LZ4KD overrides the global -O2 policy")
     erofs = (kernel / "fs/erofs/zdata.c").read_text(encoding="utf-8")
     if "z_erofs_decompress_pcluster(&be, io->eio ? -EIO : 0);" not in erofs:

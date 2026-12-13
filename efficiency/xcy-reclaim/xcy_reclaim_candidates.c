@@ -10,6 +10,24 @@ static int xcy_reclaim_name_present(const struct xcy_reclaim_names *list, const 
 	return 0;
 }
 
+static int xcy_reclaim_name_present_sorted(const struct xcy_reclaim_names *list, const char *name)
+{
+	size_t lo = 0, hi = list->count;
+
+	while (lo < hi) {
+		size_t mid = lo + (hi - lo) / 2;
+		int cmp = strcmp(list->values[mid], name);
+
+		if (cmp == 0)
+			return 1;
+		if (cmp < 0)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return 0;
+}
+
 static int xcy_reclaim_list_contains_package(const char *packages, const char *package)
 {
 	size_t length = strlen(package);
@@ -64,8 +82,8 @@ int xcy_reclaim_collect_package(const xcy_memory_snapshot_t *inventory,
 	pkg = owner->pkg;
 	if (owner->classification != XCY_MEMORY_CLASS_THIRD_PARTY ||
 	    !(owner->flags & XCY_MEMORY_IDENTITY_VALID) || !*pkg ||
-	    xcy_reclaim_name_present(&protection->package_whitelist, pkg) ||
-	    xcy_reclaim_name_present(&protection->full_whitelist, pkg) ||
+	    xcy_reclaim_name_present_sorted(&protection->package_whitelist, pkg) ||
+	    xcy_reclaim_name_present_sorted(&protection->full_whitelist, pkg) ||
 	    xcy_reclaim_name_present(&protection->visible, pkg) ||
 	    xcy_reclaim_name_present(&protection->active, pkg) ||
 	    (protection->current_game && strcmp(protection->current_game, pkg) == 0) ||
@@ -84,7 +102,7 @@ int xcy_reclaim_collect_package(const xcy_memory_snapshot_t *inventory,
 		    strcmp(member->process, "-") == 0 ||
 		    member->classification != XCY_MEMORY_CLASS_THIRD_PARTY ||
 		    !(member->flags & XCY_MEMORY_IDENTITY_VALID) ||
-		    xcy_reclaim_name_present(&protection->exact_whitelist, member->process) ||
+		    xcy_reclaim_name_present_sorted(&protection->exact_whitelist, member->process) ||
 		    xcy_reclaim_protected_uid(protection, xcy_memory_kernel_uid(member), now_ms) ||
 		    count == XCY_RECLAIM_MEMBERS_MAX)
 			return 0;

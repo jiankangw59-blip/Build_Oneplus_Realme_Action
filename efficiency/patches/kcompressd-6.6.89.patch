@@ -24,16 +24,15 @@ diff --git a/include/linux/kcompress.h b/include/linux/kcompress.h
 diff --git a/include/linux/mmzone.h b/include/linux/mmzone.h
 --- a/include/linux/mmzone.h
 +++ b/include/linux/mmzone.h
-@@ -23,6 +23,8 @@
+@@ -23,6 +23,7 @@
  #include <linux/page-flags.h>
  #include <linux/local_lock.h>
  #include <linux/android_kabi.h>
-+#include <linux/zswap.h>
 +#include <linux/kcompress.h>
  #include <asm/page.h>
  
  /* Free memory management - zoned buddy allocator.  */
-@@ -1436,7 +1438,7 @@
+@@ -1436,7 +1437,7 @@
  	struct memory_failure_stats mf_stats;
  #endif
  
@@ -68,7 +67,7 @@ diff --git a/kernel/sysctl.c b/kernel/sysctl.c
  	{ }
  };
  
-+int vm_kcompressd = 24;
++int vm_kcompressd = 16;
 +static int SYSCTL_KCOMPRESS_FIFO_SIZE = KCOMPRESS_FIFO_SIZE;
 +
  static struct ctl_table vm_table[] = {
@@ -114,16 +113,17 @@ diff --git a/mm/mm_init.c b/mm/mm_init.c
 diff --git a/mm/page_io.c b/mm/page_io.c
 --- a/mm/page_io.c
 +++ b/mm/page_io.c
-@@ -25,6 +25,8 @@
+@@ -25,6 +25,9 @@
  #include <linux/sched/task.h>
  #include <linux/delayacct.h>
  #include <linux/zswap.h>
 +#include <linux/cpumask.h>
++#include <linux/freezer.h>
 +#include <linux/kfifo.h>
  #include "swap.h"
  
  #undef CREATE_TRACE_POINTS
-@@ -176,6 +178,113 @@
+@@ -176,6 +179,106 @@
  }
  
  /*
@@ -196,24 +196,17 @@ diff --git a/mm/page_io.c b/mm/page_io.c
 +	if (!data_race(swp_swap_info(folio->swap)->flags & SWP_SYNCHRONOUS_IO))
 +		return false;
 +
-+	/* If the kcompress_fifo is full, we must swap out the head
-+	 * folio to make space for the new folio.
-+	 */
-+	scoped_guard(spinlock_irqsave, &pgdat->kcompress->kcompress_fifo_lock) {
-+		if (kfifo_len(pgdat->kcompress->kcompress_fifo) >= sysctl_kcompressd * sizeof(folio)) {
-+			if (unlikely(!kfifo_out(pgdat->kcompress->kcompress_fifo, &head, sizeof(folio)))) {
-+				/* Can't dequeue the head folio. Fall back to synchronous write. */
-+				return false;
-+			}
-+		}
-+	}
-+
-+	/* Increment the folio reference count to avoid it being freed */
++	/* Increment the folio reference count before enqueueing. */
 +	folio_get(folio);
 +
-+	/* Enqueue the folio for compression */
++	/* Atomically make room (if full) and enqueue under a single lock. */
 +	scoped_guard(spinlock_irqsave, &pgdat->kcompress->kcompress_fifo_lock) {
-+		ret = kfifo_in(pgdat->kcompress->kcompress_fifo, &folio, sizeof(folio));
++		if (kfifo_len(pgdat->kcompress->kcompress_fifo) >= sysctl_kcompressd * sizeof(folio) &&
++		    unlikely(!kfifo_out(pgdat->kcompress->kcompress_fifo, &head, sizeof(folio)))) {
++			ret = 0;
++		} else {
++			ret = kfifo_in(pgdat->kcompress->kcompress_fifo, &folio, sizeof(folio));
++		}
 +	}
 +	
 +	if (likely(ret)) {
@@ -237,7 +230,7 @@ diff --git a/mm/page_io.c b/mm/page_io.c
   * We may have stale swap cache pages in memory: notice
   * them here and get rid of the unnecessary final write.
   */
-@@ -198,6 +307,15 @@
+@@ -198,6 +304,15 @@
  		folio_unlock(folio);
  		return ret;
  	}
@@ -253,11 +246,22 @@ diff --git a/mm/page_io.c b/mm/page_io.c
  	if (zswap_store(folio)) {
  		folio_start_writeback(folio);
  		folio_unlock(folio);
-@@ -205,6 +323,57 @@
+@@ -205,6 +320,69 @@
  		return 0;
  	}
  	__swap_writepage(&folio->page, wbc);
 +	return 0;
++}
++
++static bool kcompressd_has_work(struct kcompress_data *kcompress)
++{
++	unsigned long flags;
++	bool has_work;
++
++	spin_lock_irqsave(&kcompress->kcompress_fifo_lock, flags);
++	has_work = !kfifo_is_empty(kcompress->kcompress_fifo);
++	spin_unlock_irqrestore(&kcompress->kcompress_fifo_lock, flags);
++	return has_work;
 +}
 +
 +/*
@@ -288,7 +292,8 @@ diff --git a/mm/page_io.c b/mm/page_io.c
 +	 * the system in i915_gem_shrinker.c:i915_gem_shrinker_scan()
 +	 */
 +	current->flags |= PF_MEMALLOC | PF_KSWAPD;
-+	set_user_nice(current, 19);
++	set_freezable();
++	set_user_nice(current, 5);
 +	cpumask_clear(&allowed);
 +	for_each_possible_cpu(cpu)
 +		if (cpu < 6)
@@ -297,8 +302,8 @@ diff --git a/mm/page_io.c b/mm/page_io.c
 +		pr_warn("kcompressd: could not apply CPU0-5 affinity\n");
 +
 +	while (!kthread_should_stop()) {
-+		wait_event_interruptible(pgdat->kcompress->kcompressd_wait,
-+				!kfifo_is_empty(pgdat->kcompress->kcompress_fifo) ||
++		wait_event_freezable(pgdat->kcompress->kcompressd_wait,
++				kcompressd_has_work(pgdat->kcompress) ||
 +				kthread_should_stop());
 +
 +		if (kthread_should_stop())

@@ -67,7 +67,7 @@
     },
     {
       "file": "patches/cpuidle-pending-ipi-6.6.patch",
-      "sha256": "04d2fe5528437e7e0c444fb212153c6a9c31acea8e9b66c2a5608ea0e5921421",
+      "sha256": "227bd03c3237fbc3cc379e6a7ac3cde921e2102f3777f1e2cd2262c5899c794a",
       "source": "https://lore.kernel.org/r/20260403-cpuidle_ipi-v2-1-b3e44b032e2c@oss.qualcomm.com",
       "adaptation": "Check current CPU after instrumentation_begin and balance instrumentation_end on early return."
     },
@@ -78,7 +78,7 @@
     },
     {
       "file": "patches/mglru-dirty-writeback-6.6.patch",
-      "sha256": "db7ccfd63ce6cee1e6a4fae0f33546a36050c98278551e5c534f75c2695c2b18",
+      "sha256": "4bf32a4709714f0899d14367a67357e0ed58d45b94c8c8ab4f5bd6980b641372",
       "source": "https://github.com/Wcoom/oneplus_sm8750_kernel/commit/e36ef45be91813f7aca451e4264b7dcf56aabfd2",
       "adaptation": "Preserve 6.6 private helper flow and Android hooks; pass existing isolated count to the per-batch flusher decision."
     },
@@ -94,7 +94,7 @@
     },
     {
       "file": "patches/10b3484076f4e311d4ae0d0b357d4a56d3735492.patch",
-      "sha256": "2afbce863f303883355ba55a84527f5416c8e62881e818f49dcb260f4cb4159e",
+      "sha256": "c5752f861b777f529a73748049313c5306059a0cbbfa9d382d6dee4925065428",
       "source": "https://github.com/Wcoom/oneplus_sm8750_kernel/commit/10b3484076f4e311d4ae0d0b357d4a56d3735492"
     },
     {

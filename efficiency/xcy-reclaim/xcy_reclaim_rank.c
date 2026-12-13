@@ -1,7 +1,3 @@
-#ifdef __KERNEL__
-#include <asm/neon.h>
-#endif
-
 #include "xcy_reclaim_rank.h"
 
 #define XCY_RECLAIM_MAX_RANK_ENTRIES 512U
@@ -22,16 +18,8 @@ size_t xcy_reclaim_rank(const struct xcy_reclaim_rank_entry *items, size_t count
 		return SIZE_MAX;
 	minimum_pss = (maximum_pss / 5) * 3 + ((maximum_pss % 5) * 3 + 4) / 5;
 
-	if (urgent) {
-#ifdef __KERNEL__
-		kernel_neon_begin();
-#endif
-		selected = xcy_reclaim_rank_urgent_binary64(items, count, minimum_pss);
-#ifdef __KERNEL__
-		kernel_neon_end();
-#endif
-		return selected;
-	}
+	if (urgent)
+		return xcy_reclaim_rank_urgent_binary64(items, count, minimum_pss);
 
 	for (i = 0; i < count; ++i)
 		if (items[i].valid && !items[i].recent && items[i].pss_kb >= minimum_pss &&

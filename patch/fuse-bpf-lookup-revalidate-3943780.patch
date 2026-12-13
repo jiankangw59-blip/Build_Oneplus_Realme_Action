@@ -42,13 +42,14 @@ diff --git a/fs/fuse/backing.c b/fs/fuse/backing.c
 index 1862f27..e64f795 100644
 --- a/fs/fuse/backing.c
 +++ b/fs/fuse/backing.c
-@@ -2516,3 +2516,67 @@ ssize_t fuse_bpf_simple_request(struct fuse_mount *fm, struct fuse_bpf_args *bpf
+@@ -2516,3 +2516,70 @@ ssize_t fuse_bpf_simple_request(struct fuse_mount *fm, struct fuse_bpf_args *bpf
  		};
  	return res;
  }
 +
 +int fuse_lookup_revalidate_initialize(struct fuse_bpf_args *fa, struct fuse_lookup_io *fli,
-+	       struct inode *dir, struct dentry *entry, unsigned int flags)
++	       struct inode *dir, struct dentry *entry, const struct qstr *name,
++	       unsigned int flags)
 +{
 +	*fa = (struct fuse_bpf_args) {
 +		.nodeid = get_fuse_inode(dir)->nodeid,
@@ -57,8 +58,8 @@ index 1862f27..e64f795 100644
 +		.out_numargs = 2,
 +		.flags = FUSE_BPF_OUT_ARGVAR,
 +		.in_args[0] = (struct fuse_bpf_in_arg) {
-+			.size = entry->d_name.len + 1,
-+			.value = entry->d_name.name,
++			.size = name->len + 1,
++			.value = name->name,
 +		},
 +		.out_args[0] = (struct fuse_bpf_arg) {
 +			.size = sizeof(fli->feo),
@@ -74,15 +75,16 @@ index 1862f27..e64f795 100644
 +}
 +
 +int fuse_lookup_revalidate_backing(struct fuse_bpf_args *fa, struct inode *dir,
-+			  struct dentry *entry, unsigned int flags)
++			  struct dentry *entry, const struct qstr *name,
++			  unsigned int flags)
 +{
 +	struct fuse_dentry *fuse_entry = get_fuse_dentry(entry);
-+	struct dentry *backing_entry = fuse_entry->backing_path.dentry;
++	struct dentry *backing_entry = fuse_entry ? fuse_entry->backing_path.dentry : NULL;
 +	struct fuse_entry_out *feo = (void *)fa->out_args[0].value;
 +	struct kstat stat;
 +	int err;
 +
-+	if (d_is_negative(backing_entry)) {
++	if (!backing_entry || d_is_negative(backing_entry)) {
 +		fa->error_in = -ENOENT;
 +		return 0;
 +	}
@@ -101,7 +103,8 @@ index 1862f27..e64f795 100644
 +}
 +
 +void *fuse_lookup_revalidate_finalize(struct fuse_bpf_args *fa, struct inode *dir,
-+			   struct dentry *entry, unsigned int flags)
++			   struct dentry *entry, const struct qstr *name,
++			   unsigned int flags)
 +{
 +	struct fuse_entry_bpf_out *febo = fa->out_args[1].value;
 +	struct fuse_entry_bpf *feb = container_of(febo, struct fuse_entry_bpf,
@@ -114,7 +117,7 @@ diff --git a/fs/fuse/dir.c b/fs/fuse/dir.c
 index 3bdc3f1..34e9378 100644
 --- a/fs/fuse/dir.c
 +++ b/fs/fuse/dir.c
-@@ -278,12 +278,20 @@ static int fuse_dentry_revalidate(struct dentry *entry, unsigned int flags)
+@@ -278,12 +278,23 @@ static int fuse_dentry_revalidate(struct dentry *entry, unsigned int flags)
  		parent = dget_parent(entry);
  
  #ifdef CONFIG_FUSE_BPF
@@ -123,16 +126,19 @@ index 3bdc3f1..34e9378 100644
 -		 */
  		if (get_fuse_inode(parent->d_inode)->backing_inode) {
 +			struct inode *dir = parent->d_inode;
++			struct name_snapshot name_snap;
 +			struct fuse_err_ret fer;
 +
++			take_dentry_name_snapshot(&name_snap, entry);
 +			fer = fuse_bpf_backing(dir, struct fuse_lookup_io,
 +						fuse_lookup_revalidate_initialize,
 +						fuse_lookup_revalidate_backing,
 +						fuse_lookup_revalidate_finalize,
-+						dir, entry, flags);
++						dir, entry, &name_snap.name, flags);
++			release_dentry_name_snapshot(&name_snap);
  			dput(parent);
 -			ret = 1;
-+			if (fer.ret && PTR_ERR(fer.result))
++			if (fer.ret && IS_ERR(fer.result))
 +				ret = PTR_ERR(fer.result);
 +			else
 +				ret = 1;
@@ -143,16 +149,19 @@ diff --git a/fs/fuse/fuse_i.h b/fs/fuse/fuse_i.h
 index 8e166a4..40a389b 100644
 --- a/fs/fuse/fuse_i.h
 +++ b/fs/fuse/fuse_i.h
-@@ -1804,6 +1804,13 @@ int fuse_access_initialize(struct fuse_bpf_args *fa, struct fuse_access_in *fai,
+@@ -1804,6 +1804,16 @@ int fuse_access_initialize(struct fuse_bpf_args *fa, struct fuse_access_in *fai,
  int fuse_access_backing(struct fuse_bpf_args *fa, struct inode *inode, int mask);
  void *fuse_access_finalize(struct fuse_bpf_args *fa, struct inode *inode, int mask);
  
 +int fuse_lookup_revalidate_initialize(struct fuse_bpf_args *fa, struct fuse_lookup_io *feo,
-+	       struct inode *dir, struct dentry *entry, unsigned int flags);
++	       struct inode *dir, struct dentry *entry, const struct qstr *name,
++	       unsigned int flags);
 +int fuse_lookup_revalidate_backing(struct fuse_bpf_args *fa, struct inode *dir,
-+			  struct dentry *entry, unsigned int flags);
++			  struct dentry *entry, const struct qstr *name,
++			  unsigned int flags);
 +void *fuse_lookup_revalidate_finalize(struct fuse_bpf_args *fa, struct inode *dir,
-+				struct dentry *entry, unsigned int flags);
++				struct dentry *entry, const struct qstr *name,
++				unsigned int flags);
 +
  /*
   * FUSE caches dentries and attributes with separate timeout.  The

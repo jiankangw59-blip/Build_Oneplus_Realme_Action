@@ -20,9 +20,38 @@ def function_span(source, name):
     opening = source.index("{", match.start())
     depth = 1
     end = opening + 1
-    while depth:
-        depth += (source[end] == "{") - (source[end] == "}")
+    limit = len(source)
+    while depth and end < limit:
+        ch = source[end]
+        if ch == "/" and end + 1 < limit and source[end + 1] == "/":
+            nl = source.find("\n", end + 2)
+            end = limit if nl == -1 else nl + 1
+            continue
+        if ch == "/" and end + 1 < limit and source[end + 1] == "*":
+            close = source.find("*/", end + 2)
+            if close == -1:
+                raise ValueError(f"Unterminated block comment in function: {name}")
+            end = close + 2
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            end += 1
+            while end < limit:
+                if source[end] == "\\":
+                    end += 2
+                    continue
+                if source[end] == quote:
+                    end += 1
+                    break
+                end += 1
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
         end += 1
+    if depth != 0:
+        raise ValueError(f"Unterminated function body: {name}")
     return match.start(), end
 
 
@@ -128,8 +157,12 @@ static noinline void ksu_susfs_register_new_types(struct selinux_policy *old,
         struct type_datum *type = new->policydb.type_val_to_struct[index];
         const char *name = new->policydb.sym_val_to_name[SYM_TYPES][index];
 
-        if (type && name && !type->attribute)
-            susfs_add_sus_type(name, type->value);
+        if (type && name && !type->attribute) {
+            int rc = susfs_add_sus_type(name, type->value);
+            if (rc)
+                pr_warn_ratelimited("failed to register sus type %s (%u): %d\n",
+                                    name, type->value, rc);
+        }
     }
 }
 #endif
@@ -167,27 +200,34 @@ static noinline void ksu_susfs_register_new_types(struct selinux_policy *old,
             end = body.index("    pol = ksu_dup_sepolicy(old_pol);", start)
             body = body[:start] + """    /* Capture once, before any KSU or module policy mutations. */
     if (!smp_load_acquire(&backup_sepolicy)) {
-        struct selinux_policy *snapshot = ksu_dup_sepolicy(old_pol);
+        static bool backup_sepolicy_attempted;
 
-        if (IS_ERR(snapshot)) {
-            pr_err("failed to create backup sepolicy: %ld\\n", PTR_ERR(snapshot));
-        } else {
-            /* ksu_dup_sepolicy copies the pointer; never retain the live table. */
-            snapshot->sidtab = NULL;
-            smp_store_release(&backup_sepolicy, snapshot);
-            pr_notice("SELinux clean snapshot ready: generation=%u types=%u\\n",
-                      snapshot->latest_granting, snapshot->policydb.p_types.nprim);
+        if (!backup_sepolicy_attempted) {
+            struct selinux_policy *snapshot = ksu_dup_sepolicy(old_pol);
+
+            backup_sepolicy_attempted = true;
+            if (IS_ERR(snapshot)) {
+                pr_err("failed to create backup sepolicy: %ld\\n", PTR_ERR(snapshot));
+            } else {
+                /* ksu_dup_sepolicy copies the pointer; never retain the live table. */
+                snapshot->sidtab = NULL;
+                smp_store_release(&backup_sepolicy, snapshot);
+                pr_debug("SELinux clean snapshot ready: generation=%u types=%u\\n",
+                         snapshot->latest_granting, snapshot->policydb.p_types.nprim);
+            }
         }
     }
 """ + body[end:]
         body = body.replace(publish, """    u32 seqno = old_pol->latest_granting + 1;
     pol->latest_granting = seqno;
-#ifdef CONFIG_KSU_SUSFS
+#if defined(CONFIG_KSU_SUSFS) && LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
     ksu_susfs_register_new_types(old_pol, pol);
 #endif
 """ + publish, 1)
         body = body.replace("reset_avc_cache();", "reset_avc_cache(seqno);", 1)
         body = body.replace("reset_avc_cache();", "reset_avc_cache(0);", 1)
+        require(body.index("reset_avc_cache(seqno);") < body.index("mutex_unlock(&selinux_state.policy_mutex)"),
+                f"{name} calls reset_avc_cache(seqno) after releasing policy_mutex")
         rules = replace_function(rules, name, body)
 
     services_path = kernel / "security/selinux/ss/services.c"
@@ -221,7 +261,19 @@ static noinline void ksu_susfs_register_new_types(struct selinux_policy *old,
     new_status->policyload = 0;
 #endif
 #endif
-    smp_store_release(&fake_status, new_page);""")
+    {
+        static DEFINE_SPINLOCK(fake_status_pub_lock);
+        unsigned long flags;
+
+        spin_lock_irqsave(&fake_status_pub_lock, flags);
+        if (!smp_load_acquire(&fake_status)) {
+            smp_store_release(&fake_status, new_page);
+            new_page = NULL;
+        }
+        spin_unlock_irqrestore(&fake_status_pub_lock, flags);
+        if (new_page)
+            __free_page(new_page);
+    }""")
     hide = replace_function(hide, "initialize_fake_status", init)
     drop = function(hide, "ksu_selinux_hide_drop_backup_if_unused")
     opening, closing = drop.index("{"), drop.rfind("}")

@@ -20,6 +20,7 @@
 #include <linux/workqueue.h>
 #include <trace/hooks/binder.h>
 #include <../android/binder_internal.h>
+#include <linux/pid_namespace.h>
 #include "rekernel_internal.h"
 
 #ifdef CLEAN_UP_ASYNC_BINDER
@@ -33,6 +34,7 @@ static struct tracepoint *binder_alloc_buf_tp;
 static struct tracepoint *binder_write_done_tp;
 static DEFINE_HASHTABLE(binder_cleanup_pending, 6);
 static DEFINE_SPINLOCK(binder_cleanup_lock);
+static atomic_t binder_cleanup_pending_cnt = ATOMIC_INIT(0);
 
 struct binder_cleanup_work {
 	struct work_struct work;
@@ -72,38 +74,29 @@ static void line_binder_alloc_new_buf_locked(void *data, size_t size, struct bin
 	if (is_async
 		&& (alloc->free_async_space < 3 * (size + sizeof(struct binder_buffer))
 		|| (alloc->free_async_space < WARN_AHEAD_SPACE))) {
+		bool notify = false;
+		pid_t target_tgid = 0;
+		uid_t target_uid = 0;
+
 		rcu_read_lock();
-		p = find_task_by_vpid(alloc->pid);
-		rcu_read_unlock();
+		p = find_task_by_pid_ns(alloc->pid, &init_pid_ns);
 		if (p != NULL && line_is_frozen(p)) {
+			notify = true;
+			target_tgid = task_tgid_nr(p);
+			target_uid = task_uid(p).val;
+		}
+		rcu_read_unlock();
+		if (notify) {
 #ifdef DEBUG
-			pr_info("[Re-Kernel LKM] Binder Free buffer full! from=%d | target=%d\n", task_uid(current).val, task_uid(p).val);
+			pr_info("[Re-Kernel LKM] Binder Free buffer full! from=%d | target=%d\n", task_uid(current).val, target_uid);
 #endif
 			if (rekernel_netlink_ready()) {
 				char binder_kmsg[PACKET_SIZE];
-				int len = scnprintf(binder_kmsg, sizeof(binder_kmsg), "type=Binder,bindertype=free_buffer_full,oneway=1,from_pid=%d,from=%d,target_pid=%d,target=%d,rpc_name=%s,code=%d;", task_tgid_nr(current), task_uid(current).val, task_tgid_nr(p), task_uid(p).val, "FREE_BUFFER_FULL", -1);
+				int len = scnprintf(binder_kmsg, sizeof(binder_kmsg), "type=Binder,bindertype=free_buffer_full,oneway=1,from_pid=%d,from=%d,target_pid=%d,target=%d,rpc_name=%s,code=%d;", task_tgid_nr(current), task_uid(current).val, target_tgid, target_uid, "FREE_BUFFER_FULL", -1);
 				sendMessage(binder_kmsg, len);
 			}
 		}
 	}
-}
-
-static struct hlist_head *binder_procs = NULL;
-static struct mutex *binder_procs_lock = NULL;
-
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0))
-static void line_binder_preset(void *data, struct hlist_head *hhead,
-	struct mutex *lock, struct binder_proc *proc)
-#else
-static void line_binder_preset(void *data, struct hlist_head *hhead,
-	struct mutex *lock)
-#endif
-{
-	if (binder_procs == NULL)
-		binder_procs = hhead;
-
-	if (binder_procs_lock == NULL)
-		binder_procs_lock = lock;
 }
 
 static void line_binder_reply(void *data, struct binder_proc *target_proc, struct binder_proc *proc,
@@ -153,19 +146,14 @@ static long line_copy_from_user_compatible(void *dst, const void __user *src, si
 static void line_binder_transaction(void *data, struct binder_proc *target_proc, struct binder_proc *proc,
 	struct binder_thread *thread, struct binder_transaction_data *tr)
 {
-	char buf_data[INTERFACETOKEN_BUFF_SIZE];
-	size_t buf_data_size;
-	char buf[INTERFACETOKEN_BUFF_SIZE] = {0};
-	int i = 0;
-	int j = 0;
+	if (!target_proc || !target_proc->tsk || !proc || !proc->tsk)
+		return;
+	if (task_uid(target_proc->tsk).val < MIN_USERAPP_UID ||
+	    proc->pid == target_proc->pid ||
+	    !line_is_frozen(target_proc->tsk))
+		return;
 
-	if (!(tr->flags & TF_ONE_WAY) /* sync binder */
-		&& target_proc
-		&& (NULL != target_proc->tsk)
-		&& (NULL != proc->tsk)
-		&& (task_uid(target_proc->tsk).val > MIN_USERAPP_UID)
-		&& (proc->pid != target_proc->pid)
-		&& line_is_frozen(target_proc->tsk)) {
+	if (!(tr->flags & TF_ONE_WAY)) { /* sync binder */
 #ifdef DEBUG
 		pr_info("[Re-Kernel LKM] Sync Binder Transaction! from=%d | target=%d\n", task_uid(proc->tsk).val, task_uid(target_proc->tsk).val);
 #endif
@@ -174,26 +162,25 @@ static void line_binder_transaction(void *data, struct binder_proc *target_proc,
 			int len = scnprintf(binder_kmsg, sizeof(binder_kmsg), "type=Binder,bindertype=transaction,oneway=0,from_pid=%d,from=%d,target_pid=%d,target=%d,rpc_name=%s,code=%d;", task_tgid_nr(proc->tsk), task_uid(proc->tsk).val, task_tgid_nr(target_proc->tsk), task_uid(target_proc->tsk).val, "SYNC_BINDER", -1);
 			sendMessage(binder_kmsg, len);
 		}
-	}
+	} else { /* async binder */
+		char buf_data[INTERFACETOKEN_BUFF_SIZE];
+		size_t buf_data_size = tr->data_size > INTERFACETOKEN_BUFF_SIZE ?
+				       INTERFACETOKEN_BUFF_SIZE : tr->data_size;
 
-	if ((tr->flags & TF_ONE_WAY) /* async binder */
-		&& target_proc
-		&& (NULL != target_proc->tsk)
-		&& (NULL != proc->tsk)
-		&& (task_uid(target_proc->tsk).val > MIN_USERAPP_UID)
-		&& (proc->pid != target_proc->pid)
-		&& line_is_frozen(target_proc->tsk)) {
-		buf_data_size = tr->data_size > INTERFACETOKEN_BUFF_SIZE ? INTERFACETOKEN_BUFF_SIZE : tr->data_size;
-		if (!line_copy_from_user_compatible(buf_data, (char*)tr->data.ptr.buffer, buf_data_size)) {
+		if (!line_copy_from_user_compatible(buf_data, (char *)tr->data.ptr.buffer, buf_data_size)) {
+			char buf[INTERFACETOKEN_BUFF_SIZE] = {0};
+			int i = 0;
+
 			if (buf_data_size > PARCEL_OFFSET) {
-				char *p = (char *)(buf_data) + PARCEL_OFFSET;
-				j = PARCEL_OFFSET + 1;
-				while (i < INTERFACETOKEN_BUFF_SIZE && j < buf_data_size && *p != '\0') {
+				char *p = buf_data + PARCEL_OFFSET;
+				size_t j = PARCEL_OFFSET + 1;
+
+				while (i < INTERFACETOKEN_BUFF_SIZE - 1 && j < buf_data_size && *p != '\0') {
 					buf[i++] = *p;
 					j += 2;
 					p += 2;
 				}
-				if (i == INTERFACETOKEN_BUFF_SIZE) buf[i-1] = '\0';
+				buf[i] = '\0';
 			}
 #ifdef DEBUG
 			pr_info("[Re-Kernel LKM] ASync Binder Transaction! from=%d | target=%d\n", task_uid(proc->tsk).val, task_uid(target_proc->tsk).val);
@@ -278,7 +265,7 @@ static void __nocfi binder_cleanup_worker(struct work_struct *work)
 
 	for (;;) {
 		spin_lock(&proc->inner_lock);
-		if (proc->is_dead || proc->is_frozen || !line_is_frozen(proc->tsk))
+		if (proc->is_dead || proc->is_frozen || !proc->tsk || !line_is_frozen(proc->tsk))
 			goto unlock_proc;
 		node = binder_cleanup_find_node_ilocked(cleanup);
 		if (!node)
@@ -400,6 +387,7 @@ static void line_binder_transaction_alloc_buf(void *data, struct binder_buffer *
 	spin_unlock(&proc->inner_lock);
 	spin_lock(&binder_cleanup_lock);
 	hash_add(binder_cleanup_pending, &cleanup->entry, (unsigned long)current);
+	atomic_inc(&binder_cleanup_pending_cnt);
 	spin_unlock(&binder_cleanup_lock);
 }
 
@@ -408,12 +396,16 @@ static void line_binder_write_done(void *data, int ret)
 	struct binder_cleanup_work *cleanup;
 	struct hlist_node *next;
 
+	if (likely(!atomic_read(&binder_cleanup_pending_cnt)))
+		return;
+
 	spin_lock(&binder_cleanup_lock);
 	hash_for_each_possible_safe(binder_cleanup_pending, cleanup, next, entry,
 		(unsigned long)current) {
 		if (cleanup->sender != current)
 			continue;
 		hash_del(&cleanup->entry);
+		atomic_dec(&binder_cleanup_pending_cnt);
 		/* A failing write can still have accepted earlier commands. */
 		cleanup->write_done = true;
 		queue_work(binder_cleanup_wq, &cleanup->work);
@@ -438,15 +430,10 @@ int register_binder(void)
 		pr_err("register_trace_android_vh_binder_alloc_new_buf_locked failed, rc=%d\n", rc);
 		return rc;
 	}
-	rc = register_trace_android_vh_binder_preset(line_binder_preset, NULL);
-	if (rc != LINE_SUCCESS) {
-		pr_err("register_trace_android_vh_binder_preset failed, rc=%d\n", rc);
-		goto unregister_alloc_hook;
-	}
 	rc = register_trace_android_vh_binder_reply(line_binder_reply, NULL);
 	if (rc != LINE_SUCCESS) {
 		pr_err("register_trace_android_vh_binder_reply failed, rc=%d\n", rc);
-		goto unregister_preset_hook;
+		goto unregister_alloc_hook;
 	}
 	rc = register_trace_android_vh_binder_trans(line_binder_transaction, NULL);
 	if (rc != LINE_SUCCESS) {
@@ -457,8 +444,6 @@ int register_binder(void)
 
 unregister_reply_hook:
 	unregister_trace_android_vh_binder_reply(line_binder_reply, NULL);
-unregister_preset_hook:
-	unregister_trace_android_vh_binder_preset(line_binder_preset, NULL);
 unregister_alloc_hook:
 	unregister_trace_android_vh_binder_alloc_new_buf_locked(line_binder_alloc_new_buf_locked, NULL);
 	return rc;
@@ -467,7 +452,6 @@ unregister_alloc_hook:
 void unregister_binder(void)
 {
 	unregister_trace_android_vh_binder_alloc_new_buf_locked(line_binder_alloc_new_buf_locked, NULL);
-	unregister_trace_android_vh_binder_preset(line_binder_preset, NULL);
 	unregister_trace_android_vh_binder_reply(line_binder_reply, NULL);
 	unregister_trace_android_vh_binder_trans(line_binder_transaction, NULL);
 }
@@ -556,6 +540,7 @@ void unregister_binder_cleanup(void) {
 	/* In-flight writes without write_done must only release their references. */
 	hash_for_each_safe(binder_cleanup_pending, bucket, next, cleanup, entry) {
 		hash_del(&cleanup->entry);
+		atomic_dec(&binder_cleanup_pending_cnt);
 		queue_work(binder_cleanup_wq, &cleanup->work);
 	}
 	destroy_workqueue(binder_cleanup_wq);

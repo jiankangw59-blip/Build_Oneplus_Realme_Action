@@ -87,7 +87,7 @@ new file mode 100644
 index 0000000..df821cc
 --- /dev/null
 +++ b/mm/xcy_lmk.c
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,140 @@
 +// SPDX-License-Identifier: GPL-2.0
 +#include <linux/capability.h>
 +#include <linux/compat.h>
@@ -134,13 +134,16 @@ index 0000000..df821cc
 +
 +	task_lock(task);
 +	mm = task->mm;
-+	if (mm && !(READ_ONCE(task->flags) & PF_EXITING) &&
-+	    __kuid_val(task_uid(task)) == entry->uid) {
-+		entry->rss_kib = (__u64)get_mm_rss(mm) << (PAGE_SHIFT - 10);
-+		entry->swap_kib = (__u64)get_mm_counter(mm, MM_SWAPENTS) <<
-+				 (PAGE_SHIFT - 10);
-+		entry->oom_score_adj = READ_ONCE(task->signal->oom_score_adj);
-+		entry->status = 0;
++	if (mm && !(READ_ONCE(task->flags) & PF_EXITING)) {
++		if (__kuid_val(task_uid(task)) != entry->uid) {
++			entry->status = -ESTALE;
++		} else {
++			entry->rss_kib = (__u64)get_mm_rss(mm) << (PAGE_SHIFT - 10);
++			entry->swap_kib = (__u64)get_mm_counter(mm, MM_SWAPENTS) <<
++					 (PAGE_SHIFT - 10);
++			entry->oom_score_adj = READ_ONCE(task->signal->oom_score_adj);
++			entry->status = 0;
++		}
 +	}
 +	task_unlock(task);
 +out:
@@ -171,7 +174,7 @@ index 0000000..df821cc
 +	entries = u64_to_user_ptr(batch.entries);
 +	size = batch.count * (cmd == XCY_LMK_RANK ?
 +			      sizeof(struct xcy_lmk_candidate) : sizeof(struct xcy_lmk_task));
-+	data = memdup_user(entries, size);
++	data = vmemdup_user(entries, size);
 +	if (IS_ERR(data))
 +		return PTR_ERR(data);
 +
@@ -201,7 +204,7 @@ index 0000000..df821cc
 +	if (copy_to_user(request, &batch, sizeof(batch)))
 +		error = -EFAULT;
 +out:
-+	kfree(data);
++	kvfree(data);
 +	return error;
 +}
 +

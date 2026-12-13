@@ -99,7 +99,8 @@ static void xcy_net_hold(struct bpf_map *map, u32 uid, u64 now)
 	}
 	if (hold_count >= XCY_TRAFFIC_HOLDS_MAX && !xa_load(&download_holds, uid))
 		goto out;
-	entry = xa_store(&download_holds, uid, xa_mk_value(now + XCY_DOWNLOAD_HOLD_MS), GFP_NOWAIT);
+	entry = xa_store(&download_holds, uid, xa_mk_value(now + XCY_DOWNLOAD_HOLD_MS),
+			 GFP_KERNEL | __GFP_NOWARN);
 	if (!entry)
 		++hold_count;
 out:

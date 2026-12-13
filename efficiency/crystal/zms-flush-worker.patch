@@ -60,15 +60,18 @@ diff --git a/drivers/crystalfrostwork/crystal_hybridswap/zram_drv.c b/drivers/cr
  static inline void reset_bdev(struct zram *zram) {};
  static int read_from_zms_sync(struct zram *zram, struct page *page,
  			      unsigned long handle, size_t size, u32 prio,
-@@ -6087,6 +6125,7 @@
+@@ -6087,6 +6125,10 @@
  	unregister_blkdev(zram_major, "zram");
  	cpuhp_remove_multi_state(zcomp_cpuhp_state);
  #ifdef CONFIG_CRYSTAL_HYBRIDSWAP_ZRAM_WRITEBACK
-+	destroy_workqueue(zms_bio_wq);
++	if (zms_bio_wq) {
++		destroy_workqueue(zms_bio_wq);
++		zms_bio_wq = NULL;
++	}
  	if (zram_read_wq) {
  		destroy_workqueue(zram_read_wq);
  		zram_read_wq = NULL;
-@@ -6117,12 +6156,20 @@
+@@ -6117,12 +6159,21 @@
  		cpuhp_remove_multi_state(zcomp_cpuhp_state);
  		return -ENOMEM;
  	}
@@ -86,14 +89,16 @@ diff --git a/drivers/crystalfrostwork/crystal_hybridswap/zram_drv.c b/drivers/cr
  		pr_err("Unable to register zram-control class\n");
  #ifdef CONFIG_CRYSTAL_HYBRIDSWAP_ZRAM_WRITEBACK
 +		destroy_workqueue(zms_bio_wq);
++		zms_bio_wq = NULL;
  		destroy_workqueue(zram_read_wq);
  		zram_read_wq = NULL;
  #endif
-@@ -6137,6 +6184,7 @@
+@@ -6137,6 +6188,8 @@
  		zram_debugfs_destroy();
  		class_unregister(&zram_control_class);
  #ifdef CONFIG_CRYSTAL_HYBRIDSWAP_ZRAM_WRITEBACK
 +		destroy_workqueue(zms_bio_wq);
++		zms_bio_wq = NULL;
  		destroy_workqueue(zram_read_wq);
  		zram_read_wq = NULL;
  #endif

@@ -25,17 +25,19 @@ structure changes.
  
  	if (get_nr_gens(lruvec, type) == MIN_NR_GENS)
  		return 0;
-@@ -5253,8 +5254,7 @@
+@@ -5253,8 +5254,9 @@
  	trace_mm_vmscan_lru_isolate(sc->reclaim_idx, sc->order, MAX_LRU_BATCH,
  				scanned, skipped, isolated,
  				type ? LRU_INACTIVE_FILE : LRU_INACTIVE_ANON);
 -	if (type == LRU_GEN_FILE)
 -		sc->nr.file_taken += isolated;
++	if (type == LRU_GEN_FILE)
++		sc->nr.file_taken += isolated;
 +	*nr_isolated = isolated;
  	/*
  	 * There might not be eligible folios due to reclaim_idx. Check the
  	 * remaining to prevent livelock if it's not making progress.
-@@ -5311,7 +5311,7 @@
+@@ -5311,7 +5312,7 @@
  }
  
  static int isolate_folios(struct lruvec *lruvec, struct scan_control *sc, int swappiness,
@@ -44,7 +46,7 @@ structure changes.
  {
  	int i;
  	int type;
-@@ -5339,7 +5339,7 @@
+@@ -5339,7 +5340,7 @@
  		if (tier < 0)
  			tier = get_tier_idx(lruvec, type);
  
@@ -53,7 +55,7 @@ structure changes.
  		if (scanned)
  			break;
  
-@@ -5357,6 +5357,7 @@
+@@ -5357,6 +5358,7 @@
  	int type;
  	int scanned;
  	int reclaimed;
@@ -61,7 +63,7 @@ structure changes.
  	LIST_HEAD(list);
  	LIST_HEAD(clean);
  	struct folio *folio;
-@@ -5370,7 +5371,7 @@
+@@ -5370,7 +5372,7 @@
  
  	spin_lock_irq(&lruvec->lru_lock);
  
@@ -70,18 +72,19 @@ structure changes.
  
  	scanned += try_to_inc_min_seq(lruvec, swappiness);
  
-@@ -5383,11 +5384,17 @@
+@@ -5383,11 +5385,18 @@
  		return scanned;
  retry:
  	reclaimed = shrink_folio_list(&list, pgdat, sc, &stat, false);
 -	sc->nr.unqueued_dirty += stat.nr_unqueued_dirty;
++	sc->nr.unqueued_dirty += stat.nr_unqueued_dirty;
  	sc->nr_reclaimed += reclaimed;
  	trace_mm_vmscan_lru_shrink_inactive(pgdat->node_id,
  			scanned, reclaimed, &stat, sc->priority,
  			type ? LRU_INACTIVE_FILE : LRU_INACTIVE_ANON);
 +
 +	/* Wake the flusher per isolated batch instead of after the full scan. */
-+	if (stat.nr_unqueued_dirty == isolated) {
++	if (isolated && stat.nr_unqueued_dirty + stat.nr_writeback == isolated) {
 +		wakeup_flusher_threads(WB_REASON_VMSCAN);
 +		if (!writeback_throttling_sane(sc))
 +			reclaim_throttle(pgdat, VMSCAN_THROTTLE_WRITEBACK);

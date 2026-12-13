@@ -24,11 +24,9 @@ SYS_FIND_USER_SEAM = (
     "\t\t\t\tgoto out_unlock;\t/* No processes for this user */\n"
 )
 SYS_FIND_USER_HOOK = (
+    "\t\t\tif (uid_scope_is_hidden(cred->uid, uid))\n"
+    "\t\t\t\tgoto out_unlock;\n"
     "\t\t\tuser = find_user(uid);\n"
-    "\t\t\tif (user && uid_scope_is_hidden(cred->uid, uid)) {\n"
-    "\t\t\t\tfree_uid(user);\n"
-    "\t\t\t\tuser = NULL;\n"
-    "\t\t\t}\n"
     "\t\t\tif (!user)\n"
     "\t\t\t\tgoto out_unlock;\t/* No processes for this user */\n"
 )
@@ -36,14 +34,12 @@ SYS_FIND_USER_HOOK = (
 IOPRIO_INCLUDE_ANCHOR = "#include <linux/cred.h>\n"
 IOPRIO_INCLUDE_LINE = "#include <linux/uid_scope.h>\n"
 
-IOPRIO_USER_SEAM = "\t\t\tif (!user)\n\t\t\t\tbreak;\n"
+IOPRIO_USER_SEAM = "\t\t\tif (!who)\n\t\t\t\tuser = current_user();\n"
 IOPRIO_USER_HOOK = (
-    "\t\t\tif (who && user && uid_scope_is_hidden(current_uid(), uid)) {\n"
-    "\t\t\t\tfree_uid(user);\n"
-    "\t\t\t\tuser = NULL;\n"
-    "\t\t\t}\n"
-    "\t\t\tif (!user)\n"
+    "\t\t\tif (who && uid_scope_is_hidden(current_uid(), uid))\n"
     "\t\t\t\tbreak;\n"
+    "\t\t\tif (!who)\n"
+    "\t\t\t\tuser = current_user();\n"
 )
 
 KBUILD_LINE = "obj-y += uid_scope_core.o"

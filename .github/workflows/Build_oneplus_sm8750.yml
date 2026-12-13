@@ -695,7 +695,9 @@ jobs:
               fi
               cp "$PATCH_FILE" ./Fix_Screen_Flickering.patch
               echo "开始应用屏幕闪烁修复补丁"
-              patch -p1 -F 3 < Fix_Screen_Flickering.patch
+              patch --dry-run --batch --forward --fuzz=0 -p1 < Fix_Screen_Flickering.patch
+              patch --batch --forward --fuzz=0 -p1 < Fix_Screen_Flickering.patch
+              rm -f Fix_Screen_Flickering.patch
               echo "✅ 屏幕闪烁修复补丁应用完成"
             else
               echo "⚠️ 内核版本非 6.6.118，跳过屏幕闪烁修复补丁"
@@ -827,10 +829,15 @@ jobs:
       - name: 🔧 Set Baseband-guard (开启 BBG 基带守护)
         if: ${{ env.ENABLE_BBG == 'true' }}
         run: |
+          set -euo pipefail
           cd kernel_workspace/common
           echo "正在启用 BBG 基带守护…"
-          curl -LSs https://raw.githubusercontent.com/vc-teahouse/Baseband-guard/main/setup.sh | bash
+          BBG_REF=48d9fdea643bcb41d204541400e9d8656b97a54f
+          curl -fLSs --retry 3 "https://raw.githubusercontent.com/vc-teahouse/Baseband-guard/${BBG_REF}/setup.sh" -o bbg-setup.sh
+          bash bbg-setup.sh
+          rm -f bbg-setup.sh
           sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/lockdown/lockdown,baseband_guard/ } }' ./security/Kconfig
+          grep -q 'baseband_guard' ./security/Kconfig
 
           
       - name: ⚙️ Set BakaSU (设置BakaSU)
@@ -879,17 +886,26 @@ jobs:
       - name: 🔧 Set up SUSFS (配置 SUSFS)
         if: ${{ env.ENABLE_SUSFS == 'true' }}
         run: |
+          set -euo pipefail
           cd kernel_workspace
           git clone --depth=1 https://github.com/cctv18/susfs4oki.git susfs4ksu -b oki-android15-6.6
           git -C susfs4ksu fetch --depth=1 origin c7f303f504b36d25b9a2e753edde7cd927f47e4f
           git -C susfs4ksu checkout --detach c7f303f504b36d25b9a2e753edde7cd927f47e4f
-          wget https://raw.githubusercontent.com/cctv18/oppo_oplus_realme_sm8750/main/other_patch/69_hide_stuff.patch -O ./common/69_hide_stuff.patch
+          HIDE_REF=1f68e2c058416a79dcdc5f5052000d8b7d3e7d36
+          curl -fLSs --retry 3 "https://raw.githubusercontent.com/cctv18/oppo_oplus_realme_sm8750/${HIDE_REF}/other_patch/69_hide_stuff.patch" -o ./common/69_hide_stuff.patch
           cp ./susfs4ksu/kernel_patches/50_add_susfs_in_gki-android15-6.6.patch ./common/
           cp ./susfs4ksu/kernel_patches/fs/* ./common/fs/
           cp ./susfs4ksu/kernel_patches/include/linux/* ./common/include/linux/
           cd ./common
-          patch -p1 < 50_add_susfs_in_gki-android15-6.6.patch || true
-          patch -p1 -N -F 3 < 69_hide_stuff.patch || true
+          patch -p1 --batch --forward < 50_add_susfs_in_gki-android15-6.6.patch || true
+          UNEXPECTED_REJ="$(find . -name '*.rej' ! -path './fs/proc/task_mmu.c.rej' || true)"
+          if [ -n "$UNEXPECTED_REJ" ]; then
+            echo "::error::Unexpected SUSFS patch rejects: $UNEXPECTED_REJ"
+            exit 1
+          fi
+          rm -f fs/proc/task_mmu.c.rej
+          patch -p1 --batch -N -F 3 < 69_hide_stuff.patch
+          rm -f 50_add_susfs_in_gki-android15-6.6.patch 69_hide_stuff.patch
           echo "[OK] SUSFS 补丁处理流程全部完成"
 
       - name: Fix BakaSU and SUSFS SELinux generation consistency
@@ -950,7 +966,7 @@ jobs:
             echo "CONFIG_KSU_SUSFS_TRY_UMOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
             echo "CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
             echo "CONFIG_KSU_SUSFS_SPOOF_UNAME=y" >> ./common/arch/arm64/configs/gki_defconfig
-            echo "CONFIG_KSU_SUSFS_ENABLE_LOG=y" >> ./common/arch/arm64/configs/gki_defconfig
+            echo "# CONFIG_KSU_SUSFS_ENABLE_LOG is not set" >> ./common/arch/arm64/configs/gki_defconfig
             echo "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y" >> ./common/arch/arm64/configs/gki_defconfig
             echo "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y" >> ./common/arch/arm64/configs/gki_defconfig
             echo "CONFIG_KSU_SUSFS_OPEN_REDIRECT=y" >> ./common/arch/arm64/configs/gki_defconfig
@@ -966,7 +982,7 @@ jobs:
           echo "CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y" >> ./common/arch/arm64/configs/gki_defconfig
           
           #Remove check_defconfig
-          sudo sed -i 's/check_defconfig//' ./common/build.config.gki
+          sed -i 's/check_defconfig//' ./common/build.config.gki
 
       - name: Apply Ace 6 XiaoCaiYe selection interface
         if: ${{ inputs.enable_xcy_lmk_policy }}
@@ -1051,7 +1067,7 @@ jobs:
           cd kernel_workspace
           echo "内核后缀：$DEFAULT_SUFFIX"
           ESCAPED_SUFFIX=$(printf '%s\n' "$DEFAULT_SUFFIX" | sed 's:[\/&]:\\&:g')
-          sudo sed -i "s/-4k/$ESCAPED_SUFFIX/g" ./common/arch/arm64/configs/gki_defconfig
+          sed -i "s/-4k/$ESCAPED_SUFFIX/g" ./common/arch/arm64/configs/gki_defconfig
           sed -i 's/${scm_version}//' ./common/scripts/setlocalversion
 
       - name: Fix host libbpf const qualifier compatibility
@@ -1167,7 +1183,10 @@ jobs:
           if [ "$ZRAM_PATCH" = 'LZ4KD' ]; then
             LZ4KD_SYMBOLS='ZRAM ZSMALLOC CRYPTO_LZ4KD ZRAM_DEF_COMP_LZ4KD'
             if [[ "$EFFICIENCY_PROFILE" == crystal* ]]; then
-              LZ4KD_SYMBOLS='ZSMALLOC CRYPTO_LZ4KD CRYSTAL_HYBRIDSWAP CRYSTAL_HYBRIDSWAP_ZRAM_WRITEBACK'
+              LZ4KD_SYMBOLS='ZSMALLOC CRYSTAL_HYBRIDSWAP CRYSTAL_HYBRIDSWAP_ZRAM_WRITEBACK'
+              if [[ "$EFFICIENCY_PROFILE" != crystal-lz4kds* ]]; then
+                LZ4KD_SYMBOLS="$LZ4KD_SYMBOLS CRYPTO_LZ4KD"
+              fi
             fi
             if [ "$EFFICIENCY_PROFILE" = off ]; then
               LZ4KD_SYMBOLS="$LZ4KD_SYMBOLS CRYPTO_LZ4K CRYPTO_LZ4K_OPLUS CRYPTO_DEFLATE"
@@ -1209,6 +1228,8 @@ jobs:
               fs/susfs.o fs/susfs.i \
               security/selinux/selinuxfs.i security/selinux/status.i security/selinux/ss/services.i \
               drivers/kernelsu/selinux/rules.i drivers/kernelsu/feature/selinux_hide.i
+            python3 "$WORKDIR/.github/scripts/audit_selinux_attr.py" \
+              --kernel . --bakasu ../KernelSU --report ../preflash
             python3 "$WORKDIR/.github/scripts/selinux_seqno.py" verify \
               --kernel . --report ../preflash --objdump "$CLANG_DIR/llvm-objdump"
             python3 "$WORKDIR/scripts/test_selinux_ids.py" \
@@ -1239,6 +1260,10 @@ jobs:
                 fi
               fi
             fi
+            LZ4KD_PREFLIGHT=''
+            if grep -qx 'CONFIG_CRYPTO_LZ4KD=y' out/.config; then
+              LZ4KD_PREFLIGHT='crypto/lz4kd.o'
+            fi
             make -k -j"$(nproc --all)" LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
               CC="$(pwd)/cc-wrapper" LD="$(pwd)/ld-wrapper" HOSTLD=ld.lld O=out \
               KCFLAGS+=-O2 KCFLAGS+=-Wno-error \
@@ -1248,7 +1273,7 @@ jobs:
               mm/page_io.o mm/mm_init.o kernel/sysctl.o \
               drivers/cpuidle/governors/teo.o drivers/cpuidle/governors/menu.o \
               drivers/cpuidle/cpuidle.o $ZRAM_PREFLIGHT \
-              crypto/lz4kd.o net/ipv4/tcp_bbr.o fs/f2fs/gc.o \
+              $LZ4KD_PREFLIGHT net/ipv4/tcp_bbr.o fs/f2fs/gc.o \
               2>&1 | tee ../preflash/efficiency/compile-preflight.log
           fi
 

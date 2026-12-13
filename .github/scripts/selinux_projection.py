@@ -22,7 +22,9 @@ extern struct selinux_policy *backup_sepolicy;
 /* The published snapshot is immutable and retained until shutdown. */
 noinline struct selinux_policy *security_user_query_policy(void)
 {
-	if (current_uid().val % 100000 < 10000 ||
+	u32 uid = current_uid().val;
+
+	if (uid < 10000 || (unlikely(uid >= 100000) && uid % 100000 < 10000) ||
 	    !READ_ONCE(ksu_selinux_hide_running))
 		return NULL;
 	return smp_load_acquire(&backup_sepolicy);
@@ -213,18 +215,23 @@ int security_context_str_to_sid_user(const char *scontext, u32 *sid, gfp_t gfp);
     # Status allocation happens here, outside the shared selector and RCU.
     fs = replace_function(fs, "sel_open_handle_status", """static int sel_open_handle_status(struct inode *inode, struct file *filp)
 {
-	struct page *status = selinux_kernel_status_page();
+	struct page *status;
 
 #ifdef CONFIG_KSU_SUSFS
 	if (security_user_query_policy()) {
-		if (!smp_load_acquire(&fake_status))
+		struct page *fake = smp_load_acquire(&fake_status);
+
+		if (!fake) {
 			initialize_fake_status();
-		if (!smp_load_acquire(&fake_status))
+			fake = smp_load_acquire(&fake_status);
+		}
+		if (!fake)
 			return -ENOMEM;
-		filp->private_data = smp_load_acquire(&fake_status);
+		filp->private_data = fake;
 		return 0;
 	}
 #endif
+	status = selinux_kernel_status_page();
 	if (!status)
 		return -ENOMEM;
 	filp->private_data = status;

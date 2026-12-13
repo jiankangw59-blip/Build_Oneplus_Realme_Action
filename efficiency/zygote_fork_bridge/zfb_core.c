@@ -12,8 +12,10 @@
 
 #include <linux/anon_inodes.h>
 #include <linux/capability.h>
+#include <linux/compat.h>
 #include <linux/cred.h>
 #include <linux/fcntl.h>
+#include <linux/freezer.h>
 #include <linux/fs.h>
 #include <linux/jiffies.h>
 #include <linux/kref.h>
@@ -49,14 +51,73 @@ struct zfb_waiter {
 struct zfb_session {
 	struct list_head node;
 	struct list_head waiters;
+	wait_queue_head_t wq;
 	struct zfb_ring ring;
 };
+
+#define ZFB_FAST_WATCH_MAX (ZFB_MAX_WATCHED * 2)
 
 static DEFINE_MUTEX(zfb_reg_mutex);
 static DEFINE_SPINLOCK(zfb_lock);
 static LIST_HEAD(zfb_sessions);
-static DECLARE_WAIT_QUEUE_HEAD(zfb_wq);
 static unsigned int zfb_active_sessions;
+static atomic_t zfb_fast_pids[ZFB_FAST_WATCH_MAX];
+static atomic_t zfb_fast_overflow = ATOMIC_INIT(0);
+
+static void zfb_rebuild_fast_watch_locked(void)
+{
+	struct zfb_session *sess;
+	unsigned int out = 0;
+	unsigned int i;
+	int overflow = 0;
+
+	list_for_each_entry(sess, &zfb_sessions, node) {
+		for (i = 0; i < ZFB_MAX_WATCHED; i++) {
+			__u32 pid = sess->ring.watched[i];
+			unsigned int j;
+			bool dup = false;
+
+			if (pid == 0)
+				continue;
+			for (j = 0; j < out; j++) {
+				if ((__u32)atomic_read(&zfb_fast_pids[j]) == pid) {
+					dup = true;
+					break;
+				}
+			}
+			if (dup)
+				continue;
+			if (out < ZFB_FAST_WATCH_MAX) {
+				atomic_set(&zfb_fast_pids[out++], (int)pid);
+			} else {
+				overflow = 1;
+				break;
+			}
+		}
+	}
+	for (i = out; i < ZFB_FAST_WATCH_MAX; i++)
+		atomic_set(&zfb_fast_pids[i], 0);
+	smp_wmb();
+	atomic_set(&zfb_fast_overflow, overflow);
+}
+
+static bool zfb_fast_pid_watched(__u32 parent_tgid)
+{
+	unsigned int i;
+
+	if (unlikely(atomic_read(&zfb_fast_overflow)))
+		return true;
+	smp_rmb();
+	for (i = 0; i < ZFB_FAST_WATCH_MAX; i++) {
+		__u32 p = (__u32)atomic_read(&zfb_fast_pids[i]);
+
+		if (p == 0)
+			break;
+		if (p == parent_tgid)
+			return true;
+	}
+	return false;
+}
 
 static void zfb_waiter_free(struct kref *ref)
 {
@@ -72,7 +133,7 @@ static void zfb_child_pause_work(struct callback_head *work)
 	bool need_put_list_ref = false;
 
 	if (!(current->flags & PF_EXITING)) {
-		wait_event_killable_timeout(
+		wait_event_freezekillable_timeout(
 			w->wq,
 			READ_ONCE(w->released),
 			msecs_to_jiffies(ZFB_PAUSE_TIMEOUT_MS));
@@ -94,10 +155,10 @@ static void zfb_on_fork(void *data, struct task_struct *parent,
 			struct task_struct *child)
 {
 	struct zfb_session *sess;
+	struct zfb_session *wake_sess = NULL;
 	struct zfb_waiter *w = NULL;
 	unsigned long flags;
 	__u32 parent_pid, parent_tgid, child_pid, child_tgid;
-	bool queued = false;
 
 	/* Fast path: ignore CLONE_THREAD threads and non-init PID namespaces. */
 	if (child->tgid == parent->tgid)
@@ -105,10 +166,16 @@ static void zfb_on_fork(void *data, struct task_struct *parent,
 	if (task_active_pid_ns(parent) != &init_pid_ns)
 		return;
 
-	parent_pid = (__u32)task_pid_nr(parent);
 	parent_tgid = (__u32)task_tgid_nr(parent);
+	if (likely(!zfb_fast_pid_watched(parent_tgid)))
+		return;
+
+	parent_pid = (__u32)task_pid_nr(parent);
 	child_pid = (__u32)task_pid_nr(child);
 	child_tgid = (__u32)task_tgid_nr(child);
+
+	/* trace_sched_process_fork runs in sleepable kernel_clone() context. */
+	w = kzalloc(sizeof(*w), GFP_KERNEL);
 
 	spin_lock_irqsave(&zfb_lock, flags);
 	list_for_each_entry(sess, &zfb_sessions, node) {
@@ -119,12 +186,11 @@ static void zfb_on_fork(void *data, struct task_struct *parent,
 
 		if (zfb_ring_pending(&sess->ring) >= ZFB_RING_CAP) {
 			sess->ring.dropped++;
-			break;
+			continue;
 		}
-		w = kzalloc(sizeof(*w), GFP_ATOMIC);
 		if (!w) {
 			sess->ring.dropped++;
-			break;
+			continue;
 		}
 
 		w->pid = child_pid;
@@ -145,17 +211,20 @@ static void zfb_on_fork(void *data, struct task_struct *parent,
 		if (task_work_add(child, &w->work, TWA_RESUME) == 0) {
 			list_add_tail(&w->node, &sess->waiters);
 			zfb_ring_push(&sess->ring, parent_tgid, child_pid);
-			queued = true;
-		} else {
-			kfree(w);
 			w = NULL;
+			wake_sess = sess;
+			wake_up_interruptible(&sess->wq);
+			break;
+		} else {
+			sess->ring.dropped++;
+			continue;
 		}
-		break;
 	}
 	spin_unlock_irqrestore(&zfb_lock, flags);
 
-	if (queued)
-		wake_up_interruptible(&zfb_wq);
+	if (w)
+		kfree(w);
+	(void)wake_sess;
 }
 
 static int zfb_resume_session_pid(struct zfb_session *sess, __u32 pid_nr)
@@ -192,7 +261,7 @@ static __poll_t zfb_poll(struct file *file, poll_table *wait)
 	unsigned long flags;
 	__poll_t mask = 0;
 
-	poll_wait(file, &zfb_wq, wait);
+	poll_wait(file, &sess->wq, wait);
 
 	spin_lock_irqsave(&zfb_lock, flags);
 	if (zfb_ring_pending(&sess->ring) > 0)
@@ -248,6 +317,8 @@ static long zfb_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			return -EFAULT;
 		spin_lock_irqsave(&zfb_lock, flags);
 		ret = zfb_ring_watch(&sess->ring, pid);
+		if (ret == 0)
+			zfb_rebuild_fast_watch_locked();
 		spin_unlock_irqrestore(&zfb_lock, flags);
 		return ret;
 
@@ -256,6 +327,8 @@ static long zfb_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			return -EFAULT;
 		spin_lock_irqsave(&zfb_lock, flags);
 		ret = zfb_ring_unwatch(&sess->ring, pid);
+		if (ret == 0)
+			zfb_rebuild_fast_watch_locked();
 		spin_unlock_irqrestore(&zfb_lock, flags);
 		return ret;
 
@@ -289,12 +362,20 @@ static int zfb_release(struct inode *inode, struct file *file)
 
 	spin_lock_irqsave(&zfb_lock, flags);
 	list_del(&sess->node);
+	zfb_rebuild_fast_watch_locked();
 	list_for_each_entry_safe(w, tmp, &sess->waiters, node) {
 		list_del_init(&w->node);
 		WRITE_ONCE(w->released, true);
 		list_add_tail(&w->wake_node, &to_wake);
 	}
 	spin_unlock_irqrestore(&zfb_lock, flags);
+
+	/* Wake paused children immediately before waiting for tracepoint RCU grace period. */
+	list_for_each_entry_safe(w, tmp, &to_wake, wake_node) {
+		list_del_init(&w->wake_node);
+		wake_up_all(&w->wq);
+		kref_put(&w->ref, zfb_waiter_free);
+	}
 
 	if (zfb_active_sessions > 0) {
 		zfb_active_sessions--;
@@ -308,13 +389,6 @@ static int zfb_release(struct inode *inode, struct file *file)
 
 	mutex_unlock(&zfb_reg_mutex);
 
-	/* Safety net: resume all waiting children so nothing can hang on daemon exit. */
-	list_for_each_entry_safe(w, tmp, &to_wake, wake_node) {
-		list_del_init(&w->wake_node);
-		wake_up_all(&w->wq);
-		kref_put(&w->ref, zfb_waiter_free);
-	}
-
 	kfree(sess);
 	return 0;
 }
@@ -323,7 +397,9 @@ static const struct file_operations zfb_fops = {
 	.poll = zfb_poll,
 	.read = zfb_read,
 	.unlocked_ioctl = zfb_ioctl,
-	.compat_ioctl = zfb_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = compat_ptr_ioctl,
+#endif
 	.release = zfb_release,
 	.llseek = noop_llseek,
 };
@@ -341,7 +417,7 @@ long zfb_try_prctl(int option, unsigned long arg2, unsigned long arg3,
 	if ((u64)arg2 != ZFB_MAGIC_LO || (u64)arg3 != ZFB_MAGIC_HI ||
 	    arg4 != 0 || arg5 != 0)
 		return -ENOSYS;
-	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) || !capable(CAP_SYS_ADMIN))
+	if (!uid_eq(current_euid(), GLOBAL_ROOT_UID) || !capable(CAP_SYS_ADMIN))
 		return -ENOSYS;
 
 	sess = kzalloc(sizeof(*sess), GFP_KERNEL);
@@ -350,6 +426,7 @@ long zfb_try_prctl(int option, unsigned long arg2, unsigned long arg3,
 	zfb_ring_init(&sess->ring);
 	INIT_LIST_HEAD(&sess->node);
 	INIT_LIST_HEAD(&sess->waiters);
+	init_waitqueue_head(&sess->wq);
 
 	mutex_lock(&zfb_reg_mutex);
 	if (zfb_active_sessions == 0) {

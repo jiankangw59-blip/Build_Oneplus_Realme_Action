@@ -245,23 +245,68 @@ static int memcg_snapshot_at(struct crystal_hybridswap_memcg *snapshot,
 	return ret;
 }
 
+struct memcg_hook_work {
+	struct work_struct work;
+	struct cgroup_subsys_state *css;
+	bool offline;
+};
+
+static int memcg_update_app_uid(struct cgroup_subsys_state *css, bool create,
+				s64 *app_uid);
+
+static void memcg_hook_workfn(struct work_struct *work)
+{
+	struct memcg_hook_work *hw = container_of(work, struct memcg_hook_work, work);
+	struct crystal_hybridswap_memcg *entry;
+	int ret;
+
+	if (hw->offline) {
+		mutex_lock(&memcg_lock);
+		entry = memcg_find_locked(hw->css);
+		if (entry) {
+			chs_log_ratelimited(CHS_LOG_DEBUG,
+				"memcg offline cleanup id=%llu name=%s\n",
+				entry->cgroup_id, entry->name);
+			memcg_free_entry_locked(entry);
+		}
+		mutex_unlock(&memcg_lock);
+	} else {
+		ret = memcg_update_app_uid(hw->css, true, NULL);
+		if (ret)
+			chs_log_ratelimited(CHS_LOG_WARN,
+					    "app_uid update failed ret=%d\n",
+					    ret);
+	}
+
+	css_put(hw->css);
+	kfree(hw);
+}
+
+static void memcg_queue_hook_work(struct cgroup_subsys_state *css, bool offline)
+{
+	struct memcg_hook_work *hw;
+
+	if (!css || !chs.wq)
+		return;
+
+	hw = kmalloc(sizeof(*hw), GFP_ATOMIC);
+	if (!hw)
+		return;
+
+	INIT_WORK(&hw->work, memcg_hook_workfn);
+	hw->css = css;
+	hw->offline = offline;
+	css_get(css);
+	if (!queue_work(chs.wq, &hw->work)) {
+		css_put(css);
+		kfree(hw);
+	}
+}
+
 static void memcg_css_offline(void *data, struct cgroup_subsys_state *css,
 		struct mem_cgroup *memcg)
 {
-	struct crystal_hybridswap_memcg *entry;
-
-	if (!css)
-		return;
-
-	mutex_lock(&memcg_lock);
-	entry = memcg_find_locked(css);
-	if (entry) {
-		chs_log_ratelimited(CHS_LOG_DEBUG,
-			"memcg offline cleanup id=%llu name=%s\n",
-			entry->cgroup_id, entry->name);
-		memcg_free_entry_locked(entry);
-	}
-	mutex_unlock(&memcg_lock);
+	memcg_queue_hook_work(css, true);
 }
 
 static s64 memcg_task_app_uid(struct task_struct *task)
@@ -328,17 +373,12 @@ static void memcg_cgroup_attach(void *data, struct cgroup_subsys *ss,
 {
 	struct cgroup_subsys_state *css = NULL;
 	struct task_struct *task;
-	int ret;
 
 	if (ss != &memory_cgrp_subsys)
 		return;
 
 	cgroup_taskset_for_each(task, css, tset) {
-		ret = memcg_update_app_uid(css, true, NULL);
-		if (ret)
-			chs_log_ratelimited(CHS_LOG_WARN,
-					    "app_uid update failed ret=%d\n",
-					    ret);
+		memcg_queue_hook_work(css, false);
 		break;
 	}
 }

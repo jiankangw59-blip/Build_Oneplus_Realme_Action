@@ -1,8 +1,8 @@
 {
   "source_file": "drivers/crystalfrostwork/crystal_hybridswap/zms.c",
-  "source_sha256": "e3f6b60165558ac29c591a55bcc3ab21c11ee6162ae0095ebb3d78ecdc7a11a8",
+  "source_sha256": "d9a86c41d13a45e744f3c35dd0b239b761293cac358a1cf00a39f12f45eb677f",
   "patch_sha256": "7d781a401ff0878e95bf38e71f919541329b15705d621a90538507480fe52754",
-  "patched_sha256": "8a7bde34007ab6a2eeba579db38235188f19e2e263f5afe54fd1a39a1ea4e8b6",
+  "patched_sha256": "ee84a04c38cf0cb570c3fc48339ef0fc58c4adce4ab3d8189bc02fe5902495cd",
   "patch_file": "zms-exact-stats.patch",
   "fuzz": 0,
   "counter_batch": 32,

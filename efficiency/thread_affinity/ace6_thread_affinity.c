@@ -28,7 +28,7 @@
 #include "frame_policy.h"
 
 #define MAX_PENDING 4096
-#define PROC_NAME_CACHE_BITS 9
+#define PROC_NAME_CACHE_BITS 11
 #define PROC_NAME_CACHE_SIZE (1U << PROC_NAME_CACHE_BITS)
 #define INITIAL_SNAPSHOT 16384
 #define INITIAL_SCENE_GROUPS 512
@@ -87,6 +87,7 @@ struct proc_name_entry {
 	pid_t tgid;
 	struct mm_struct *mm;
 	unsigned long arg_start;
+	u64 start_boottime;
 	char name[PROCESS_NAME_LEN];
 };
 static struct proc_name_entry proc_name_cache[PROC_NAME_CACHE_SIZE];
@@ -174,6 +175,8 @@ static bool process_name(struct task_struct *task, char name[PROCESS_NAME_LEN])
 	char *base;
 	int size;
 
+	u64 start_bt = task->group_leader ? task->group_leader->start_boottime : task->start_boottime;
+
 	if (!mm)
 		return false;
 	spin_lock(&mm->arg_lock);
@@ -184,7 +187,8 @@ static bool process_name(struct task_struct *task, char name[PROCESS_NAME_LEN])
 		return false;
 	}
 	entry = &proc_name_cache[(unsigned int)tgid & (PROC_NAME_CACHE_SIZE - 1)];
-	if (entry->tgid == tgid && entry->mm == mm && entry->arg_start == start) {
+	if (entry->tgid == tgid && entry->mm == mm && entry->arg_start == start &&
+	    entry->start_boottime == start_bt) {
 		memcpy(name, entry->name, PROCESS_NAME_LEN);
 		mmput(mm);
 		return true;
@@ -204,6 +208,7 @@ static bool process_name(struct task_struct *task, char name[PROCESS_NAME_LEN])
 		entry->tgid = tgid;
 		entry->mm = mm;
 		entry->arg_start = start;
+		entry->start_boottime = start_bt;
 		strscpy(entry->name, name, sizeof(entry->name));
 	}
 	return true;
@@ -290,8 +295,16 @@ static enum affinity_result apply_mask(struct task_struct *task, const struct cp
 static void restore_mask(struct task_struct *task, const struct affinity_state *original)
 {
 	struct affinity_state applied;
+	cpumask_t allowed;
 	const struct cpumask *request = original->has_request ? &original->requested : NULL;
-	const struct cpumask *mask = request ? request : &original->effective;
+	const struct cpumask *mask;
+
+	if (request) {
+		mask = request;
+	} else {
+		cpuset_cpus_allowed(task, &allowed);
+		mask = cpumask_empty(&allowed) ? &original->effective : &allowed;
+	}
 
 	apply_mask(task, mask, request, &applied);
 }
@@ -435,33 +448,39 @@ static void apply_task(struct task_struct *task, struct task_struct *parent, con
 			restore_lease(lease);
 		return;
 	}
-	if (!lease) {
-		if (cpumask_equal(&observed.effective, &effective) &&
-		    same_affinity(&observed, &original))
-			return;
-		lease = kzalloc(sizeof(*lease), GFP_KERNEL);
-		if (!lease) {
-			atomic_long_inc(&failed);
-			return;
-		}
-		get_task_struct(task);
-		lease->task = task;
-		lease->original = original;
-		lease->applied = observed;
-		hash_add(leases, &lease->node, (unsigned long)task);
-		lease_count++;
-	}
-	if (!cpumask_equal(&observed.effective, &effective)) {
-		enum affinity_result result;
+	{
+		bool created = false;
 
-		result = apply_mask(task, requested, requested, &lease->applied);
-		if (result == AFFINITY_EXITING)
-			free_lease(lease);
-		if (result != AFFINITY_APPLIED)
-			return;
-		atomic_long_inc(&changed);
-		if (automatic)
-			atomic_long_inc(&adapted);
+		if (!lease) {
+			if (cpumask_equal(&observed.effective, &effective) &&
+			    same_affinity(&observed, &original))
+				return;
+			lease = kzalloc(sizeof(*lease), GFP_KERNEL);
+			if (!lease) {
+				atomic_long_inc(&failed);
+				return;
+			}
+			get_task_struct(task);
+			lease->task = task;
+			lease->original = original;
+			lease->applied = observed;
+			hash_add(leases, &lease->node, (unsigned long)task);
+			lease_count++;
+			created = true;
+		}
+		if (!cpumask_equal(&observed.effective, &effective)) {
+			enum affinity_result result;
+
+			result = apply_mask(task, requested, requested, &lease->applied);
+			if (result == AFFINITY_EXITING ||
+			    (created && result != AFFINITY_APPLIED))
+				free_lease(lease);
+			if (result != AFFINITY_APPLIED)
+				return;
+			atomic_long_inc(&changed);
+			if (automatic)
+				atomic_long_inc(&adapted);
+		}
 	}
 }
 
@@ -636,6 +655,29 @@ static void run_event(struct work_struct *work)
 	atomic_dec(&pending);
 }
 
+static void reap_exiting_leases_locked(void)
+{
+	struct thread_lease *lease;
+	struct hlist_node *tmp;
+	unsigned int bucket;
+
+	hash_for_each_safe(leases, bucket, tmp, lease, node) {
+		if (READ_ONCE(lease->task->flags) & PF_EXITING)
+			free_lease(lease);
+	}
+	if (game_leader && (READ_ONCE(game_leader->flags) & PF_EXITING))
+		stop_game();
+}
+
+static void reap_workfn(struct work_struct *work)
+{
+	mutex_lock(&policy_lock);
+	reap_exiting_leases_locked();
+	mutex_unlock(&policy_lock);
+}
+
+static DECLARE_WORK(reap_work, reap_workfn);
+
 static void queue_event(struct task_struct *task, struct task_struct *parent,
 			bool exit, bool invalidate)
 {
@@ -663,6 +705,8 @@ static void queue_event(struct task_struct *task, struct task_struct *parent,
 drop:
 	atomic_dec(&pending);
 	atomic_long_inc(&dropped);
+	if (exit && affinity_wq)
+		queue_work(affinity_wq, &reap_work);
 }
 
 static void on_fork(void *data, struct task_struct *parent, struct task_struct *task)
@@ -987,6 +1031,7 @@ static int replace_scene(struct file *file, struct scene_context *next)
 		ret = -EBUSY;
 		goto out;
 	}
+	reap_exiting_leases_locked();
 	previous = scene;
 	if (next && previous && !memcmp(next, previous, offsetof(struct scene_context, feedback_deadline_ns))) {
 		/* A fresh update may renew feedback without changing thread rules. */
@@ -1112,11 +1157,15 @@ static ssize_t control_write(struct file *file, const char __user *user,
 static ssize_t control_read(struct file *file, char __user *user,
 			    size_t size, loff_t *offset)
 {
-	char stats[1280];
+	char *stats;
 	int len;
+	ssize_t ret;
 
+	stats = kmalloc(1280, GFP_KERNEL);
+	if (!stats)
+		return -ENOMEM;
 	mutex_lock(&policy_lock);
-	len = scnprintf(stats, sizeof(stats),
+	len = scnprintf(stats, 1280,
 		"revision=%u\nrules=%u\nvalidated=%u\nleases=%u\npending=%d\nchanged=%ld\nclamped=%ld\nfailed=%ld\ndropped=%ld\n"
 		"profile_wire=1\ncontext_windowed=1\ncontext_feedback_deadline_v1=1\n"
 		"wire_lines=%u\nstored_rules=%u\nprofiles=%u\nprofile_bindings=%u\n"
@@ -1140,7 +1189,9 @@ static ssize_t control_read(struct file *file, char __user *user,
 		snapshot.capacity, snapshot.growths, scene_groups.capacity,
 		scene_captured_groups, scene_captured_threads, atomic_long_read(&exit_skipped));
 	mutex_unlock(&policy_lock);
-	return simple_read_from_buffer(user, size, offset, stats, len);
+	ret = simple_read_from_buffer(user, size, offset, stats, len);
+	kfree(stats);
+	return ret;
 }
 
 static const struct file_operations control_ops = {

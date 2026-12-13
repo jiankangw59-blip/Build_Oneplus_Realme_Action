@@ -11,11 +11,13 @@ snapshot, not a guarantee that no new interrupt can arrive after the check.
 
 --- a/drivers/cpuidle/cpuidle.c
 +++ b/drivers/cpuidle/cpuidle.c
-@@ -222,6 +222,11 @@ noinstr int cpuidle_enter_state(struct cpuidle_device *dev,
+@@ -222,6 +222,13 @@ noinstr int cpuidle_enter_state(struct cpuidle_device *dev,
  
  	instrumentation_begin();
  
 +	if (cpus_peek_for_pending_ipi(cpumask_of(dev->cpu))) {
++		dev->last_residency_ns = 0;
++		local_irq_enable();
 +		instrumentation_end();
 +		return -EBUSY;
 +	}

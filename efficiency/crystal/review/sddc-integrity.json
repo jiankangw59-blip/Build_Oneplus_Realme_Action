@@ -1,9 +1,9 @@
 {
   "upstream_commit": "13d291aef3d1d9607ad3fa5ff30dc23b2888a3da",
   "source_file": "drivers/crystalfrostwork/crystal_hybridswap/sddc/crystal_sddc.c",
-  "source_sha256": "7f0b3dc9c0cc9a0ce54d3aa5dbc05aac2bb464f7778969281112981055a9af2d",
+  "source_sha256": "25bbd351f37870a50c4545b9159833db25797f286c6ddb95aec2815c1aabed20",
   "patch_sha256": "dea7c0e140926560adbe5fa6a30942c0f3b919c14690de613b49fdaf704e2554",
-  "patched_sha256": "e51140d12d447b21dc61101f819ad764a60d84ca949c8956a9a55f8095f6aa05",
+  "patched_sha256": "fff0ee495341d0a07d49a9baa715ec0a4d6f63731c0cf0a4d1417d489c85bcb4",
   "new_state_cases": 2,
   "expected_state_cases": 26,
   "expected_codec_cases": 6,

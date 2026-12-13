@@ -98,12 +98,13 @@ static enum xcy_reclaim_outcome xcy_signal_group(const struct xcy_signal_round *
 	enum xcy_reclaim_outcome outcome = XCY_RECLAIM_NO_CANDIDATE;
 	size_t i, j;
 
+	if (!round->valid_guard(round->context, pick->group,
+				ktime_to_ms(ktime_get_boottime()), urgent))
+		return outcome;
+
 	for (i = 0; i < group->count; ++i) {
-		u64 now = ktime_to_ms(ktime_get_boottime());
 		size_t end = i ? i + 1 : group->count;
 
-		if (!round->valid_guard(round->context, pick->group, now, urgent))
-			break;
 		/* Confirm the complete group immediately before its first action.
 		 * Subsequent checks cover the remaining target without requiring
 		 * already-signalled members to stay alive. */

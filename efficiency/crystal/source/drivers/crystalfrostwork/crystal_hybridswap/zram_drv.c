@@ -1319,9 +1319,6 @@ static bool zram_zms_gc_should_run(const struct zms_stats *stats)
 	if (crystal_hybridswap_system_sleeping())
 		return false;
 
-	if (!check_charging_state())
-		return false;
-
 	if (!stats || !stats->nr_blocks || !stats->used_blocks)
 		return false;
 
@@ -1356,6 +1353,9 @@ static int zram_zms_gc_run_locked(struct zram *zram, const char *reason)
 		return 0;
 
 	if (crystal_hybridswap_system_sleeping())
+		return 0;
+
+	if (!check_charging_state())
 		return 0;
 
 	ret = zms_get_stats(zram->zms, &stats);
@@ -1418,19 +1418,22 @@ static void zram_zms_gc_periodic_workfn(struct work_struct *work)
 	struct delayed_work *dwork = to_delayed_work(work);
 	struct zram *zram = container_of(dwork, struct zram,
 					 zms_gc_periodic_work);
+	int ret = 0;
 
 	if (READ_ONCE(zram->zms_gc_stopping))
 		return;
 
 	if (down_read_trylock(&zram->init_lock)) {
 		if (!READ_ONCE(zram->zms_gc_stopping) && init_done(zram))
-			zram_zms_gc_run_locked(zram, "periodic");
+			ret = zram_zms_gc_run_locked(zram, "periodic");
 		up_read(&zram->init_lock);
 	}
 
 	if (!READ_ONCE(zram->zms_gc_stopping))
 		queue_delayed_work(system_unbound_wq,
 				   &zram->zms_gc_periodic_work,
+				   ret == -EAGAIN ?
+				   msecs_to_jiffies(ZRAM_ZMS_GC_CONTINUE_DELAY_MS) :
 				   ZRAM_ZMS_GC_PERIODIC_INTERVAL);
 }
 
