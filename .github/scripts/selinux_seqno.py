@@ -160,7 +160,7 @@ static noinline void ksu_susfs_register_new_types(struct selinux_policy *old,
         if (type && name && !type->attribute) {
             int rc = susfs_add_sus_type(name, type->value);
             if (rc)
-                pr_warn_ratelimited("failed to register sus type %s (%u): %d\n",
+                pr_warn_ratelimited("failed to register sus type %s (%u): %d\\n",
                                     name, type->value, rc);
         }
     }
@@ -289,6 +289,17 @@ static noinline void ksu_susfs_register_new_types(struct selinux_policy *old,
 extern bool ksu_is_manager_uid(u32 uid);
 #endif
 """, 1)
+    susfs_patched = re.sub(
+        r"(#else\n#define SUSFS_LOGI\(fmt, \.\.\.\)[ \t]*\n#define SUSFS_LOGE\(fmt, \.\.\.\)[ \t]*\n)(#endif)",
+        r"\1#define SUSFS_LOGI_RL(fmt, ...) do { } while (0)\n"
+        r"#define SUSFS_LOGE_RL(fmt, ...) do { } while (0)\n\2",
+        susfs,
+        count=1,
+    )
+    if "#define SUSFS_LOGI_RL(" in susfs:
+        require("#define SUSFS_LOGI_RL(fmt, ...) do { } while (0)" in susfs_patched,
+                "SUSFS disabled-log macro stubs did not apply")
+    susfs = susfs_patched
     entry = "struct st_susfs_sus_type_hlist {\n\tstruct hlist_node                       node;\n};"
     require(susfs.count(entry) == 1, "SUSFS type registry layout changed")
     susfs = susfs.replace(entry, entry.replace("\n};", "\n\tu32 type_value;\n};"), 1)
