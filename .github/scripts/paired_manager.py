@@ -191,12 +191,12 @@ def sign(args):
                             check=True, capture_output=True, text=True)
     verification = result.stdout + result.stderr
     (report / "apk-signature-verification.txt").write_text(verification, encoding="utf-8")
-    certificate = re.search(r"Signer #1 certificate SHA-256 digest: ([0-9a-f]+)", verification)
+    certificate = re.search(r"(?:Signer #1|V2 Signer:) certificate SHA-256 digest: ([0-9a-f]+)", verification)
     if not certificate or certificate[1] != expected:
         raise ValueError("Signed APK does not use the pinned owner certificate")
     schemes = dict(re.findall(r"Verified using (v[\d.]+) scheme[^\n]*: (true|false)", verification))
     if schemes.get("v2") != "true" or any(
-            schemes.get(version) != "false" for version in ("v1", "v3", "v3.1", "v4")):
+            schemes.get(version) == "true" for version in ("v1", "v3", "v3.1", "v3.2", "v4")):
         raise ValueError("BakaSU requires v2-only signing without v1/v3/v4")
     with zipfile.ZipFile(signed) as archive:
         if hashlib.sha256(archive.read("lib/arm64-v8a/libksud.so")).hexdigest() != manifest["ksud_sha256"]:
