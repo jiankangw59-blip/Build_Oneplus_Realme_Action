@@ -129,7 +129,9 @@ static const struct genl_ops rekernel_genl_ops[] = {
 static const struct genl_multicast_group rekernel_genl_mcgrps[] = {
 	{
 		.name  = REKERNEL_GENL_MCGRP_NAME,
+#ifdef GENL_MCAST_CAP_NET_ADMIN
 		.flags = GENL_MCAST_CAP_NET_ADMIN,
+#endif
 	},
 };
 
