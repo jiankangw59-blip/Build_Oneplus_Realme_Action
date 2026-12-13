@@ -16,6 +16,7 @@ typedef _Bool bool;
 #define rcu_dereference_protected(x, condition) (x)
 #define smp_load_acquire(x) (*(x))
 #define pr_notice(...) ((void)0)
+#define pr_debug(...) ((void)0)
 #define EINVAL 22
 #define SECSID_NULL 0
 #define AVD_FLAGS_PERMISSIVE 1
