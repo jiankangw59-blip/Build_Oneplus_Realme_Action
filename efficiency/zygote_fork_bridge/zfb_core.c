@@ -15,7 +15,6 @@
 #include <linux/compat.h>
 #include <linux/cred.h>
 #include <linux/fcntl.h>
-#include <linux/freezer.h>
 #include <linux/fs.h>
 #include <linux/jiffies.h>
 #include <linux/kref.h>
@@ -133,12 +132,15 @@ static void zfb_child_pause_work(struct callback_head *work)
 	bool need_put_list_ref = false;
 
 	if (!(current->flags & PF_EXITING)) {
-		freezer_do_not_count();
-		wait_event_killable_timeout(
-			w->wq,
-			READ_ONCE(w->released),
-			msecs_to_jiffies(ZFB_PAUSE_TIMEOUT_MS));
-		freezer_count();
+		long timeout = msecs_to_jiffies(ZFB_PAUSE_TIMEOUT_MS);
+
+		might_sleep();
+		if (!READ_ONCE(w->released))
+			(void)___wait_event(
+				w->wq,
+				___wait_cond_timeout(READ_ONCE(w->released)),
+				(TASK_KILLABLE | TASK_FREEZABLE), 0, timeout,
+				__ret = schedule_timeout(__ret));
 	}
 
 	spin_lock_irqsave(&zfb_lock, flags);
