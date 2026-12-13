@@ -891,8 +891,6 @@ jobs:
           git clone --depth=1 https://github.com/cctv18/susfs4oki.git susfs4ksu -b oki-android15-6.6
           git -C susfs4ksu fetch --depth=1 origin c7f303f504b36d25b9a2e753edde7cd927f47e4f
           git -C susfs4ksu checkout --detach c7f303f504b36d25b9a2e753edde7cd927f47e4f
-          HIDE_REF=1f68e2c058416a79dcdc5f5052000d8b7d3e7d36
-          curl -fLSs --retry 3 "https://raw.githubusercontent.com/cctv18/oppo_oplus_realme_sm8750/${HIDE_REF}/other_patch/69_hide_stuff.patch" -o ./common/69_hide_stuff.patch
           cp ./susfs4ksu/kernel_patches/50_add_susfs_in_gki-android15-6.6.patch ./common/
           cp ./susfs4ksu/kernel_patches/fs/* ./common/fs/
           cp ./susfs4ksu/kernel_patches/include/linux/* ./common/include/linux/
@@ -904,8 +902,7 @@ jobs:
             exit 1
           fi
           rm -f fs/proc/task_mmu.c.rej
-          patch -p1 --batch -N -F 3 < 69_hide_stuff.patch
-          rm -f 50_add_susfs_in_gki-android15-6.6.patch 69_hide_stuff.patch
+          rm -f 50_add_susfs_in_gki-android15-6.6.patch
           echo "[OK] SUSFS 补丁处理流程全部完成"
 
       - name: Fix BakaSU and SUSFS SELinux generation consistency
