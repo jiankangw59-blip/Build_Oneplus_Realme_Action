@@ -95,6 +95,11 @@ on:
         type: boolean
         default: false
 
+      enable_uid_scope_filter:
+        description: "Build the built-in per-caller priority UID scope filter (HMA kernel backend)"
+        type: boolean
+        default: false
+
       custom_kernel_suffix:
         description: "✏️ 自定义内核名称- (-开头 留空则默认官方）"
         required: false
@@ -1031,6 +1036,16 @@ jobs:
           python3 efficiency/zygote_fork_bridge/test_install_builtin.py
           python3 efficiency/zygote_fork_bridge/install_builtin.py --kernel kernel_workspace/common
 
+      - name: Attach built-in per-caller priority UID scope filter
+        if: ${{ inputs.enable_uid_scope_filter }}
+        run: |
+          set -euo pipefail
+          cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
+            efficiency/uid_scope/test_uid_scope_table.c -o "$RUNNER_TEMP/test_uid_scope_table"
+          "$RUNNER_TEMP/test_uid_scope_table"
+          python3 efficiency/uid_scope/test_install_builtin.py
+          python3 efficiency/uid_scope/install_builtin.py --kernel kernel_workspace/common
+
       - name: 🔧 Set Kernel name (设置内核名称)
         run: |
           cd kernel_workspace
@@ -1270,6 +1285,13 @@ jobs:
             grep -E '[[:space:]]zfb_try_prctl$' out/System.map \
               | tee ../preflash/efficiency/zygote-fork-bridge.txt
             test -s ../preflash/efficiency/zygote-fork-bridge.txt
+          fi
+
+          if [ "${{ inputs.enable_uid_scope_filter }}" = true ]; then
+            mkdir -p ../preflash/efficiency
+            grep -E '[[:space:]](uid_scope_try_prctl|__uid_scope_is_hidden)$' out/System.map \
+              | tee ../preflash/efficiency/uid-scope-filter.txt
+            test "$(wc -l < ../preflash/efficiency/uid-scope-filter.txt)" -ge 2
           fi
 
           if [ "$EFFICIENCY_PROFILE" != off ]; then
@@ -1622,6 +1644,9 @@ jobs:
           FEATURES="${FEATURES}- ✅ BakaSU (KernelSU)"$'\n'
           if [ "${{ github.event.inputs.enable_susfs }}" = "true" ]; then
             FEATURES="${FEATURES}- ✅ SUSFS 挂载支持"$'\n'
+          fi
+          if [ "${{ github.event.inputs.enable_uid_scope_filter }}" = "true" ]; then
+            FEATURES="${FEATURES}- ✅ 内置 Per-Caller Priority UID Scope 过滤 (HMA 内核后端)"$'\n'
           fi
 
           # 自定义内核后缀
