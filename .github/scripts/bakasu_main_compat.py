@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 
-MAIN = "2734e0bc155759955880f5fb99be640fc5b92156"
+MAIN = "ee6f4c6d95aceb355856382e933b796e32df47d1"
 SELINUX_BASE = "7b65bde0710b5e7c6f755545cb15a4abd417f3a8"
 RESTORE = (
     "kernel/selinux/rules.c", "kernel/selinux/sepolicy.c", "kernel/selinux/sepolicy.h",
@@ -55,9 +55,13 @@ def apply(source):
         raise ValueError("Unrelated official sources were modified: " + str(changed - overrides))
     retained = [
         "userspace/ksud/bin/aarch64/waitsys",
+        "userspace/ksud/src/anykernel3.rs",
+        "userspace/ksud/src/assets.rs",
         "manager/app/src/main/java/org/bakasu/bakasu/ui/webui/file/FileInterface.kt",
         "manager/app/src/main/java/org/bakasu/bakasu/ui/webui/pm/KsuPm.kt",
         "kernel/manager/throne_tracker.c", "kernel/supercall/dispatch.c",
+        "kernel/feature/module_blacklist.c", "kernel/feature/sucompat.c",
+        "kernel/hook/syscall_event_bridge.c",
         "kernel/include/arch.h", "kernel/compat/kernel_compat.h",
         "kernel/hook/x86_64/syscall_hook.c",
     ]

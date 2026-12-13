@@ -12,6 +12,7 @@ fn source_metadata(source: &Path) -> io::Result<fs::Metadata> {
     Ok(metadata)
 }
 
+#[allow(dead_code)]
 fn hard_link_matches(source: &fs::Metadata, target: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(target) {
         Ok(target) => Ok(target.is_file() && source.dev() == target.dev()
@@ -48,6 +49,7 @@ fn remove_stale_target(target: &Path) -> io::Result<()> {
     }
 }
 
+#[allow(dead_code)]
 pub fn ensure_hard_link(source: &Path, target: &Path) -> io::Result<()> {
     let metadata = source_metadata(source)?;
     // A correct link may share ksud's immutable inode. Never unlink it.

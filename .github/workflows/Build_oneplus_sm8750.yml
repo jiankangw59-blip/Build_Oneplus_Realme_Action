@@ -834,7 +834,7 @@ jobs:
           set -euo pipefail
           cd kernel_workspace
           echo "正在配置BakaSU..."
-          BAKASU_REF=2734e0bc155759955880f5fb99be640fc5b92156
+          BAKASU_REF=ee6f4c6d95aceb355856382e933b796e32df47d1
           curl -fLSs --retry 3 "https://raw.githubusercontent.com/Baka-SU/BakaSU/${BAKASU_REF}/kernel/setup.sh" -o bakasu-setup.sh
           bash bakasu-setup.sh "$BAKASU_REF"
           test "$(git -C KernelSU rev-parse HEAD)" = "$BAKASU_REF"

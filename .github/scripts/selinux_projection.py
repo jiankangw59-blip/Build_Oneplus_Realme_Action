@@ -268,6 +268,11 @@ int security_context_str_to_sid_user(const char *scontext, u32 *sid, gfp_t gfp);
     # Keep the upstream checks/AVC ordering and actual live-policy transition.
     body = body.replace("security_context_to_sid(value, size,", "security_context_to_sid_user(value, size,", 1)
     hooks = replace_function(hooks, "selinux_setprocattr", body)
+    xattr = function(hooks, "selinux_inode_setxattr")
+    require(xattr.count("security_context_to_sid(value, size,") == 1, "Native inode_setxattr parser changed")
+    # Keep RELABELFROM, cap_mac_admin/force, RELABELTO, validate_transition and ASSOCIATE native.
+    xattr = xattr.replace("security_context_to_sid(value, size,", "security_context_to_sid_user(value, size,", 1)
+    hooks = replace_function(hooks, "selinux_inode_setxattr", xattr)
     require("handle_selinux_" not in hooks and "susfs_selinux_" not in hooks,
             "SUSFS still replaces a native LSM entry")
 
@@ -299,6 +304,8 @@ def verify(kernel, report, objdump, function, object_code, function_code, requir
         require("avc_has_perm(" in body, f"{name} lost its native permission check")
     require("security_context_to_sid_user(value, size," in function(hooks, "selinux_setprocattr"),
             "Procattr does not share user-input validation")
+    require("security_context_to_sid_user(value, size," in function(hooks, "selinux_inode_setxattr"),
+            "inode_setxattr does not share user-input validation")
     # Apart from selecting the user API, native transaction/LSM bodies are exact.
     for path, input_name, names in (
         (fs_source, "selinuxfs-input.c", entries),
@@ -366,6 +373,9 @@ def verify(kernel, report, objdump, function, object_code, function_code, requir
     procattr = function_code(hooks_obj, "selinux_setprocattr")
     require("security_context_to_sid_user" in procattr, "Compiled procattr bypasses the user API")
     (report / "selinux_setprocattr.disasm").write_text(procattr)
+    xattr = function_code(hooks_obj, "selinux_inode_setxattr")
+    require("security_context_to_sid_user" in xattr, "Compiled inode_setxattr bypasses the user API")
+    (report / "selinux_inode_setxattr.disasm").write_text(xattr)
     for name in ("security_user_query_policy", "security_parse_user_context",
                  "security_compute_av_user", "security_compute_av_user_projected",
                  "security_context_to_sid_user"):

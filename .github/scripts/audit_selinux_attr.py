@@ -56,6 +56,10 @@ def audit(kernel, bakasu, report):
     restored = after.replace("security_context_to_sid_user(", "security_context_to_sid(")
     if before != restored:
         raise ValueError("setprocattr changed beyond the explicit user conversion wrapper")
+    xattr_before, xattr_after = function(native, "selinux_inode_setxattr"), function(actual, "selinux_inode_setxattr")
+    xattr_restored = xattr_after.replace("security_context_to_sid_user(", "security_context_to_sid(")
+    if xattr_before != xattr_restored:
+        raise ValueError("inode_setxattr changed beyond the explicit user conversion wrapper")
     registrations = []
     for path in (bakasu / "kernel").rglob("*.c"):
         text = path.read_text(encoding="utf-8")
@@ -68,6 +72,7 @@ def audit(kernel, bakasu, report):
               "baseline_sha256": captured["sha256"],
               "credential_functions": checks,
               "setprocattr_only_delta": "security_context_to_sid -> security_context_to_sid_user; original current branching and credentials order retained",
+              "inode_setxattr_only_delta": "security_context_to_sid -> security_context_to_sid_user; original RELABELFROM, cap_mac_admin/force, RELABELTO, validate_transition and ASSOCIATE order retained",
               "bakasu_credential_lifecycle_registrations": registrations}
     (report / "credential-path-audit.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print("Native credential lifecycle and setprocattr source boundaries verified")
