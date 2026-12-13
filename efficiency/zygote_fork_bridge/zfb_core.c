@@ -133,10 +133,12 @@ static void zfb_child_pause_work(struct callback_head *work)
 	bool need_put_list_ref = false;
 
 	if (!(current->flags & PF_EXITING)) {
-		wait_event_freezekillable_timeout(
+		freezer_do_not_count();
+		wait_event_killable_timeout(
 			w->wq,
 			READ_ONCE(w->released),
 			msecs_to_jiffies(ZFB_PAUSE_TIMEOUT_MS));
+		freezer_count();
 	}
 
 	spin_lock_irqsave(&zfb_lock, flags);
@@ -155,7 +157,6 @@ static void zfb_on_fork(void *data, struct task_struct *parent,
 			struct task_struct *child)
 {
 	struct zfb_session *sess;
-	struct zfb_session *wake_sess = NULL;
 	struct zfb_waiter *w = NULL;
 	unsigned long flags;
 	__u32 parent_pid, parent_tgid, child_pid, child_tgid;
@@ -212,7 +213,6 @@ static void zfb_on_fork(void *data, struct task_struct *parent,
 			list_add_tail(&w->node, &sess->waiters);
 			zfb_ring_push(&sess->ring, parent_tgid, child_pid);
 			w = NULL;
-			wake_sess = sess;
 			wake_up_interruptible(&sess->wq);
 			break;
 		} else {
@@ -224,7 +224,6 @@ static void zfb_on_fork(void *data, struct task_struct *parent,
 
 	if (w)
 		kfree(w);
-	(void)wake_sess;
 }
 
 static int zfb_resume_session_pid(struct zfb_session *sess, __u32 pid_nr)
