@@ -1,7 +1,9 @@
+#include <linux/anon_inodes.h>
 #include <linux/atomic.h>
 #include <linux/capability.h>
 #include <linux/cred.h>
 #include <linux/errno.h>
+#include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/ktime.h>
 #include <linux/poll.h>
@@ -34,6 +36,7 @@ struct xcy_reclaim_channel {
 
 static const struct xcy_reclaim_channel_ops *channel_ops;
 static atomic_t channel_open = ATOMIC_INIT(0);
+static atomic_t notice_open_count = ATOMIC_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(notice_wait);
 static DEFINE_SPINLOCK(notice_lock);
 static atomic64_t notice_generation = ATOMIC64_INIT(0);
@@ -164,17 +167,47 @@ int xcy_reclaim_channel_next(struct xcy_reclaim_channel *channel, u64 request, c
 				     operation == 'I' ? 'F' : operation, members, count);
 }
 
-static int xcy_channel_open(struct inode *inode, struct file *file)
+static const struct file_operations xcy_channel_fops;
+
+bool xcy_reclaim_channel_connected(void)
+{
+	return atomic_read(&channel_open) != 0;
+}
+
+bool xcy_reclaim_events_connected(void)
+{
+	return atomic_read(&notice_open_count) > 0;
+}
+
+static bool xcy_authorize_channel_caller(bool *is_root, u32 *secid)
+{
+	*is_root = false;
+	*secid = 0;
+	if (current_user_ns() != &init_user_ns)
+		return false;
+	if (uid_eq(current_euid(), GLOBAL_ROOT_UID)) {
+		if (!capable(CAP_SYS_ADMIN))
+			return false;
+		*is_root = true;
+		return true;
+	}
+	if (__kuid_val(current_euid()) == 1000)
+		return xcy_check_publisher_label(secid);
+	return false;
+}
+
+long xcy_reclaim_channel_open_fd(void)
 {
 	struct xcy_reclaim_channel *channel;
+	struct file *file;
 	u32 secid = 0;
-	bool root_publisher = uid_eq(current_euid(), GLOBAL_ROOT_UID);
-	int error;
+	bool root_publisher = false;
+	int fd, error;
 
-	if (!(file->f_mode & FMODE_READ) || !(file->f_mode & FMODE_WRITE) ||
-	    current_user_ns() != &init_user_ns ||
-	    !(root_publisher ? capable(CAP_SYS_ADMIN) : xcy_check_publisher_label(&secid)))
-		return -EACCES;
+	if (!xcy_authorize_channel_caller(&root_publisher, &secid))
+		return -ENOSYS;
+	if (!READ_ONCE(channel_ops))
+		return -ENODEV;
 	if (atomic_cmpxchg(&channel_open, 0, 1))
 		return -EBUSY;
 	channel = kzalloc(sizeof(*channel), GFP_KERNEL);
@@ -194,11 +227,27 @@ static int xcy_channel_open(struct inode *inode, struct file *file)
 	error = channel_ops->open(channel, &channel->context);
 	if (error)
 		goto destroy;
-	error = xcy_reclaim_runtime_start(&channel->runtime, file, xcy_begin_round, xcy_retire_round, channel);
-	if (error)
+	fd = get_unused_fd_flags(O_CLOEXEC);
+	if (fd < 0) {
+		error = fd;
 		goto close;
-	file->private_data = channel;
-	return nonseekable_open(inode, file);
+	}
+	file = anon_inode_getfile("[eventfd]", &xcy_channel_fops, channel, O_RDWR | O_CLOEXEC);
+	if (IS_ERR(file)) {
+		error = PTR_ERR(file);
+		put_unused_fd(fd);
+		goto close;
+	}
+	file->f_mode &= ~(FMODE_LSEEK | FMODE_PREAD | FMODE_PWRITE);
+	error = xcy_reclaim_runtime_start(&channel->runtime, file, xcy_begin_round, xcy_retire_round, channel);
+	if (error) {
+		file->private_data = NULL;
+		fput(file);
+		put_unused_fd(fd);
+		goto close;
+	}
+	fd_install(fd, file);
+	return fd;
 close:
 	channel_ops->close(channel->context);
 destroy:
@@ -214,6 +263,8 @@ static int xcy_channel_release(struct inode *inode, struct file *file)
 {
 	struct xcy_reclaim_channel *channel = file->private_data;
 
+	if (!channel)
+		return 0;
 	xcy_reclaim_runtime_stop(&channel->runtime);
 	cancel_work_sync(&channel->retire_work);
 	xcy_reclaim_mailbox_close(&channel->mailbox);
@@ -301,18 +352,10 @@ out:
 }
 
 static const struct file_operations xcy_channel_fops = {
-	.open = xcy_channel_open,
 	.release = xcy_channel_release,
 	.read = xcy_channel_read,
 	.write = xcy_channel_write,
 	.llseek = no_llseek,
-};
-
-static struct miscdevice xcy_channel_device = {
-	.minor = MISC_DYNAMIC_MINOR,
-	.name = "xcy_reclaim",
-	.fops = &xcy_channel_fops,
-	.mode = 0660,
 };
 
 struct xcy_notice_reader {
@@ -322,28 +365,41 @@ struct xcy_notice_reader {
 	bool root;
 };
 
-static int xcy_notice_open(struct inode *inode, struct file *file)
+static const struct file_operations xcy_notice_fops;
+
+long xcy_reclaim_events_open_fd(void)
 {
 	struct xcy_notice_reader *reader;
 	u32 secid = 0;
-	bool root = uid_eq(current_euid(), GLOBAL_ROOT_UID);
+	bool root = false;
+	int fd;
 
-	if ((file->f_mode & FMODE_WRITE) || current_user_ns() != &init_user_ns ||
-	    !(root ? capable(CAP_SYS_ADMIN) : xcy_check_publisher_label(&secid)))
-		return -EACCES;
+	if (!xcy_authorize_channel_caller(&root, &secid))
+		return -ENOSYS;
+	if (!READ_ONCE(channel_ops))
+		return -ENODEV;
 	reader = kzalloc(sizeof(*reader), GFP_KERNEL);
 	if (!reader)
 		return -ENOMEM;
 	mutex_init(&reader->lock);
 	reader->root = root;
 	reader->secid = secid;
-	file->private_data = reader;
-	return nonseekable_open(inode, file);
+	atomic_inc(&notice_open_count);
+	fd = anon_inode_getfd("[eventfd]", &xcy_notice_fops, reader,
+			      O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+	if (fd < 0) {
+		atomic_dec(&notice_open_count);
+		kfree(reader);
+	}
+	return fd;
 }
 
 static int xcy_notice_release(struct inode *inode, struct file *file)
 {
-	kfree(file->private_data);
+	if (file->private_data) {
+		kfree(file->private_data);
+		atomic_dec(&notice_open_count);
+	}
 	return 0;
 }
 
@@ -395,34 +451,16 @@ out:
 }
 
 static const struct file_operations xcy_notice_fops = {
-	.open = xcy_notice_open,
 	.release = xcy_notice_release,
 	.read = xcy_notice_read,
 	.poll = xcy_notice_poll,
 	.llseek = no_llseek,
 };
 
-static struct miscdevice xcy_notice_device = {
-	.minor = MISC_DYNAMIC_MINOR,
-	.name = "xcy_reclaim_events",
-	.fops = &xcy_notice_fops,
-	.mode = 0440,
-};
-
 int xcy_reclaim_channel_register(const struct xcy_reclaim_channel_ops *ops)
 {
-	int error;
-
 	if (!ops || !ops->open || !ops->close || !ops->retire || !ops->publish || !ops->receive || channel_ops)
 		return -EINVAL;
-	channel_ops = ops;
-	error = misc_register(&xcy_notice_device);
-	if (!error) {
-		error = misc_register(&xcy_channel_device);
-		if (error)
-			misc_deregister(&xcy_notice_device);
-	}
-	if (error)
-		channel_ops = NULL;
-	return error;
+	WRITE_ONCE(channel_ops, ops);
+	return 0;
 }

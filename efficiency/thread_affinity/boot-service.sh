@@ -4,7 +4,6 @@ module=${0%/*}
 controller=$module/affinityctl
 rules=$module/rules
 legacy=/data/adb/modules/AppOpt_Aloazny
-node=/dev/ace6_thread_affinity
 scene=/data/user/0/com.omarea.vtools/files/xiaocaiye_a11y_state
 games=/data/user/0/com.omarea.vtools/shared_prefs/games.xml
 display=/sys/class/backlight/panel0-backlight/brightness
@@ -21,7 +20,7 @@ fi
 
 exec >> "$module/service.log" 2>&1
 echo "$(date '+%F %T') starting kernel affinity policy"
-if [ -c "$node" ] && ! grep -qx 'rules=0' "$node"; then
+if "$controller" probe >/dev/null 2>&1 && ! "$controller" status 2>/dev/null | grep -qx 'rules=0'; then
 	echo 'Affinity rules already have an owner'
 	exit 1
 fi
@@ -52,7 +51,7 @@ trap rollback EXIT
 trap 'exit 1' HUP INT TERM
 rm -f "$module/ready"
 
-grep -qx 'game_tgid=0' "$node" || exit 1
+"$controller" status 2>/dev/null | grep -qx 'game_tgid=0' || exit 1
 ! pidof AppOpt >/dev/null || exit 1
 "$controller" check "$rules" >/dev/null || exit 1
 
@@ -71,7 +70,7 @@ done
 "$controller" watch-games "$scene" "$display" "$games" &
 watcher=$!
 tries=0
-until grep -q '^foreground=[^-]' "$node" || [ "$tries" -ge 20 ]; do
+until "$controller" status 2>/dev/null | grep -q '^foreground=[^-]' || [ "$tries" -ge 20 ]; do
 	kill -0 "$watcher" 2>/dev/null || exit 1
 	tries=$((tries + 1))
 	sleep 0.1

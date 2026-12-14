@@ -1,12 +1,16 @@
 --- a/Kconfig
 +++ b/Kconfig
-@@ -4,2 +4,3 @@
+@@ -1,27 +1,10 @@
+ menu "Re:Kernel"
+ 
+ config REKERNEL
 -	bool "Re:Kernel module"
 -	depends on MODULES
 +	bool "Re:Kernel built-in support"
 +	depends on ANDROID_BINDER_IPC=y && ANDROID_VENDOR_HOOKS
 +	depends on KPROBES && KALLSYMS_ALL && NETFILTER && INET && IPV6=y
-@@ -8,19 +9 @@
+ 	default n
+ 	help
 -	  Make tombstone users get a better experience.
 -	  Tips: Enabling this will build Re-Kernel as a module
 -
@@ -27,18 +31,117 @@
 -	  compatibility with an older userspace daemon that has not been updated to
 -	  resolve the "rekernel" Generic Netlink family by name.
 +	  Enable the Re:Kernel hooks and Generic Netlink interface.
+ endmenu
 --- a/Makefile
 +++ b/Makefile
-@@ -1 +1 @@
+@@ -1,4 +1,4 @@
 -obj-m := rekernel.o
 +obj-$(CONFIG_REKERNEL) += rekernel.o
+ rekernel-y := rekernel_main.o rekernel_netlink.o rekernel_binder.o rekernel_signal.o rekernel_netfilter.o
+ ifdef REKERNEL_VERSION
+ ccflags-y += -DREKERNEL_VERSION=\"$(REKERNEL_VERSION)\"
 --- a/rekernel_binder.c
 +++ b/rekernel_binder.c
-@@ -22 +22 @@
+@@ -19,7 +19,7 @@
+ #include <linux/tracepoint.h>
+ #include <linux/workqueue.h>
+ #include <trace/hooks/binder.h>
 -#include <../android/binder_internal.h>
 +#include "../android/binder_internal.h"
+ #include <linux/pid_namespace.h>
+ #include "rekernel_internal.h"
+ 
+@@ -504,7 +504,7 @@
+ 		return -ENOENT;
+ 	}
+ 
+-	binder_cleanup_wq = alloc_workqueue("rekernel_binder_cleanup", WQ_UNBOUND | WQ_MEM_RECLAIM, 1);
++	binder_cleanup_wq = alloc_workqueue("rekernel_binder_cleanup", WQ_UNBOUND, 1);
+ 	if (!binder_cleanup_wq)
+ 		return -ENOMEM;
+ 
 --- a/rekernel_main.c
 +++ b/rekernel_main.c
-@@ -75 +75 @@
+@@ -12,15 +12,17 @@
+ 
+ static int __init start_rekernel(void)
+ {
++#ifdef DEBUG
+ 	pr_info("Thank you for choosing Re:Kernel!\n");
+-#ifdef DEBUG
+ 	pr_info("Debug mode is enabled!\n");
+ #endif
+ 
+ 	if (rekernel_netlink_start() != LINE_SUCCESS)
+ 		return LINE_ERROR;
+ 
++#ifdef DEBUG
+ 	pr_info("Re-Kernel start hooking!\n");
++#endif
+ 
+ 	if (register_binder() != LINE_SUCCESS) {
+ 		pr_err("%s: Failed to hook binder!\n", __func__);
+@@ -44,7 +46,9 @@
+ 	}
+ #endif
+ 
++#ifdef DEBUG
+ 	pr_info("Re-Kernel hooked!\n");
++#endif
+ 	return LINE_SUCCESS;
+ 
+ #ifdef CLEAN_UP_ASYNC_BINDER
+@@ -62,7 +66,9 @@
+ 
+ static void __exit exit_rekernel(void)
+ {
++#ifdef DEBUG
+ 	pr_info("Re-Kernel closing...\n");
++#endif
+ #ifdef CLEAN_UP_ASYNC_BINDER
+ 	unregister_binder_cleanup();
+ #endif
+@@ -72,7 +78,7 @@
+ 	rekernel_netlink_stop();
+ }
+ 
 -module_init(start_rekernel);
 +late_initcall(start_rekernel);
+ module_exit(exit_rekernel);
+ 
+ MODULE_LICENSE("GPL");
+--- a/rekernel_netlink.c
++++ b/rekernel_netlink.c
+@@ -121,8 +121,9 @@
+ 		.doit  = rekernel_genl_del_monitor_net,
+ 	},
+ 	{
+-		.cmd  = REKERNEL_C_GET_VERSION,
+-		.doit = rekernel_genl_get_version,
++		.cmd   = REKERNEL_C_GET_VERSION,
++		.flags = GENL_ADMIN_PERM,
++		.doit  = rekernel_genl_get_version,
+ 	},
+ };
+ 
+@@ -349,8 +350,10 @@
+ 		}
+ 	}
+ #else
++#ifdef DEBUG
+ 	pr_info("Re:Kernel v%s | DEVELOPER: Sakion Team | GENL FAMILY: %s\n", REKERNEL_MAJOR_VERSION, REKERNEL_GENL_FAMILY_NAME);
+ 	pr_info("Trying to register Re:Kernel Generic Netlink family......\n");
++#endif
+ 
+ 	if (genl_register_family(&rekernel_genl_family) != 0) {
+ 		pr_err("Failed to register Re:Kernel genl family!\n");
+@@ -358,7 +361,9 @@
+ 	}
+ 	rekernel_genl_registered = true;
+ 
++#ifdef DEBUG
+ 	pr_info("Registered Re:Kernel genl family! ID: %d\n", rekernel_genl_family.id);
++#endif
+ #endif
+ 
+ 	return LINE_SUCCESS;

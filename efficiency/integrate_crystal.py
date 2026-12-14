@@ -49,14 +49,14 @@ SDDC_STATS = {
             "after_stats_sha256": "d55c3114ec9520f12fb5e936c27fedfa356577c41570ca48987985fd20e3785a",
         },
         DRIVER + "/zram_drv.c": {
-            "original_sha256": "2f9d2e37829788ddd77b118ee59358454eb5b3213e86b81b081b28c0ea3dda91",
-            "after_integrity_sha256": "2f9d2e37829788ddd77b118ee59358454eb5b3213e86b81b081b28c0ea3dda91",
-            "after_stats_sha256": "b202c549e072ed13a7983d2104f7ca70f2af4b170ff9cefb6536dc8ba0a59b7a",
+            "original_sha256": "80c70a4b3988b1dd19a0881cb9032559238dd6a7290f2ecbbe70cc4d4f4382e8",
+            "after_integrity_sha256": "80c70a4b3988b1dd19a0881cb9032559238dd6a7290f2ecbbe70cc4d4f4382e8",
+            "after_stats_sha256": "d7c02f9ec237bb18787ea2981baf0c5d55a2652799fdcf033836ae88d0d3e72d",
         },
     },
     "read_only_stats_export": True, "wire_format_changed": False, "global_kmi_changed": False,
 }
-STATS_PLATFORM_DRIVER_SHA256 = "ba164510d0e8b0a395ce2b9bc1a771bdc0f2c263320e336345b1974b4307a284"
+STATS_PLATFORM_DRIVER_SHA256 = "ad14a6cefdde5d29233b16b663e9e65d6bf870f634e66bc4872e625815508c55"
 SDDC_KUNIT_CONFIG = {
     "target": SDDC_INTEGRITY["source_file"],
     "base_after_integrity_sha256": SDDC_INTEGRITY["patched_sha256"],
@@ -85,10 +85,10 @@ ZMS_BIO_SOURCES = {
     DRIVER + "/zms.h": ("1f86113461f73d69444e0e60a77186e1cb97c7b6a606c09166536a53fcfd50f5",
                         "f847d0b69ffd15caf5b80ad6633c38fa3696313407286072c0432051ae3d0546"),
 }
-ZMS_BIO_BASE_DRIVER = ("0fdc516b28c3ef9de44f752ffd0dc72cee76c751f8f1b813b0d53edf11320893",
-                       "7bc370af2cc8526c227035dd228806a220e8fd50f141a62dca1738a9ba8808e9")
+ZMS_BIO_BASE_DRIVER = ("8d4a8ab7030c8a13c512bc5ab502d1f135d4ebaf1c8834c62ab94c41d34ea410",
+                       "62ebb4ead4a83a805056f7c2fff73d4016d05faaf135a5ea5ee8da33ab046b91")
 ZMS_BIO_COMBINED_DRIVER = (STATS_PLATFORM_DRIVER_SHA256,
-                           "8667ff714851258f61de414336d77fe9222f375adfab84f7c7d8d22e23da3a19")
+                           "2a8dfb3821174e1e7dcdf5f383867553d18e77b19d3a2f7ff1df14849f0d8079")
 
 
 def zms_bio_patch_policy(profile):

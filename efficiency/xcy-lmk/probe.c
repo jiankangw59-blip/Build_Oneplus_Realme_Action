@@ -7,6 +7,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -39,20 +40,9 @@ static unsigned long long self_start_ticks(void)
 
 static void run(void)
 {
-	FILE *misc = fopen("/proc/misc", "r");
-	check(misc != NULL, "read-misc-devices");
-	int minor, found = 0;
-	char name[128];
-	while (fscanf(misc, "%d %127s", &minor, name) == 2) {
-		if (!strcmp(name, "xcy_lmk")) {
-			found = 1;
-			break;
-		}
-	}
-	fclose(misc);
-	check(found && mknod("/dev/xcy_lmk", S_IFCHR | 0600, makedev(10, minor)) == 0, "register-device");
-	int fd = open("/dev/xcy_lmk", O_RDONLY | O_CLOEXEC);
-	check(fd >= 0, "open-device");
+	int fd = prctl(XCY_LMK_PRCTL_OPEN_FD, (unsigned long)XCY_LMK_MAGIC_LO,
+		       (unsigned long)XCY_LMK_MAGIC_HI, 0UL, 0UL);
+	check(fd >= 0, "open-prctl-anon-inode");
 
 	struct xcy_lmk_candidate candidates[] = {
 		{ .pss_kib = 1000, .flags = XCY_LMK_CANDIDATE_ELIGIBLE | XCY_LMK_CANDIDATE_RECENT },
@@ -92,6 +82,9 @@ static void run(void)
 	check(setuid(65534) == 0, "drop-capability");
 	check(ioctl(fd, XCY_LMK_READ_TASKS, &batch) == -1 && errno == EPERM,
 	      "reject-ioctl-without-capability-even-on-inherited-fd");
+	check(prctl(XCY_LMK_PRCTL_OPEN_FD, (unsigned long)XCY_LMK_MAGIC_LO,
+		    (unsigned long)XCY_LMK_MAGIC_HI, 0UL, 0UL) == -1 && errno == EINVAL,
+	      "unprivileged-prctl-returns-stock-einval");
 	close(fd);
 }
 

@@ -37,7 +37,15 @@ def clean():
  if (s/'cleanup-blocked').exists() or (s/'legacy-running').exists():return 1
  print('legacy_was_running='+str(int((s/'legacy-stop-pending').exists())))
  return 0
-a=sys.argv[1];log(a)
+a=sys.argv[1]
+if a=='probe':
+ dev=os.environ.get('TRANSACTION_DEVICE','/dev/null')
+ sys.exit(0 if os.path.exists(dev) else 1)
+if a=='status':
+ dev=os.environ.get('TRANSACTION_DEVICE','/dev/null')
+ if not os.path.exists(dev):sys.exit(1)
+ status();sys.exit(0)
+log(a)
 if a=='unpack-settings':
  source=pathlib.Path(os.environ['TRANSACTION_FIXTURES'])/sys.stdin.read().strip()
  for name in ('settings.json','config.bin','games.bin','scene.bin','fas.bin','enabled','scene-required','aux.bin','aux-required'):

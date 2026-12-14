@@ -1,0 +1,13 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+#ifndef _XCY_RECLAIM_UAPI_H
+#define _XCY_RECLAIM_UAPI_H
+
+#define XCY_RECLAIM_PRCTL_OPEN_FD  0x58435201
+#define XCY_RECLAIM_MAGIC_LO       0x7863795f72656331ULL /* "xcy_rec1" */
+#define XCY_RECLAIM_MAGIC_HI       0x362e365f63686e31ULL /* "6.6_chn1" */
+
+#define XCY_RECLAIM_FD_PUBLISHER   1UL
+#define XCY_RECLAIM_FD_EVENTS      2UL
+#define XCY_RECLAIM_FD_POLICY      3UL
+
+#endif /* _XCY_RECLAIM_UAPI_H */

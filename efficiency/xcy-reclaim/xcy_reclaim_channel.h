@@ -1,7 +1,7 @@
 #ifndef XCY_RECLAIM_CHANNEL_H
 #define XCY_RECLAIM_CHANNEL_H
 
-#include <linux/miscdevice.h>
+#include <linux/types.h>
 
 #include "xcy_reclaim_reply.h"
 #include "xcy_reclaim_runtime.h"
@@ -25,8 +25,12 @@ struct xcy_reclaim_channel_ops {
 		       const struct xcy_reclaim_reply *reply, xcy_memory_snapshot_t *snapshot);
 };
 
-/* The finished policy registers one device; opening it attaches one publisher. */
+/* The finished policy registers one channel provider; prctl opens anon_inode FDs. */
 int xcy_reclaim_channel_register(const struct xcy_reclaim_channel_ops *ops);
+long xcy_reclaim_channel_open_fd(void);
+long xcy_reclaim_events_open_fd(void);
+bool xcy_reclaim_channel_connected(void);
+bool xcy_reclaim_events_connected(void);
 struct xcy_reclaim_runtime *xcy_reclaim_channel_runtime(struct xcy_reclaim_channel *channel);
 int xcy_reclaim_channel_next(struct xcy_reclaim_channel *channel, u64 request, char operation,
 				const struct xcy_reclaim_member *members, size_t count);

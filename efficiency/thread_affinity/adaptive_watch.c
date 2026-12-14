@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
+#include <sys/prctl.h>
 #include <sys/signalfd.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -20,10 +21,22 @@
 #include <sys/system_properties.h>
 #endif
 
+#include "ace6_affinity_uapi.h"
 #include "adaptive_watch.h"
 #include "scene_provenance.h"
 
 #define DEVICE "/dev/ace6_thread_affinity"
+
+static int open_affinity_control(void)
+{
+	int fd = prctl(ACE6_AFF_PRCTL_OPEN_FD, (unsigned long)ACE6_AFF_MAGIC_LO,
+		       (unsigned long)ACE6_AFF_MAGIC_HI, 0UL, 0UL);
+	if (fd >= 0)
+		return fd;
+	if (errno != EINVAL)
+		return -1;
+	return open(DEVICE, O_RDWR | O_CLOEXEC);
+}
 #define SCENE_APP "com.omarea.vtools"
 #define SCENE_APP_DIR "/data/user/0/" SCENE_APP
 #define SCENE_RECORD SCENE_APP_DIR "/files/xiaocaiye_a11y_state"
@@ -392,7 +405,7 @@ static int refresh_context(int *ctl, const char *node, const char *brightness, c
 		char features[1024];
 		ssize_t length;
 
-		*ctl = open(DEVICE, O_RDWR | O_CLOEXEC);
+		*ctl = open_affinity_control();
 		if (*ctl < 0)
 			return -1;
 		length = read(*ctl, features, sizeof(features) - 1);

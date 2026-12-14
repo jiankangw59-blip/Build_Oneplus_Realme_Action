@@ -107,19 +107,18 @@ def configure(kernel, profile="baseline"):
     fragment = (HERE / "ace6-baseline.config").read_text(encoding="utf-8")
     # The compressor patch adds a choice; select it only after all other config edits.
     defconfig = kernel / "arch/arm64/configs/gki_defconfig"
-    # A runtime mask update skips ordered WQs in 6.6. Set the native boot
-    # parameter before pools are created, while preserving the OEM command line.
-    cmdlines = re.findall(r'^CONFIG_CMDLINE="(.*)"$', defconfig.read_text(encoding="utf-8"), re.M)
-    if not cmdlines:
-        raise RuntimeError("Missing OEM default kernel command line")
-    cmdline = re.sub(r"(?:^|\s)workqueue\.unbound_cpus=\S+", "", cmdlines[-1]).strip()
-    cmdline += " workqueue.unbound_cpus=0-5"
+    # Keep CONFIG_CMDLINE stock (early unbound workqueue mask 0-5 is applied
+    # natively in kernel/workqueue.c without exposing workqueue.unbound_cpus).
     if profile == "crystal-lz4kds-test":
+        cmdlines = re.findall(r'^CONFIG_CMDLINE="(.*)"$', defconfig.read_text(encoding="utf-8"), re.M)
+        if not cmdlines:
+            raise RuntimeError("Missing OEM default kernel command line")
+        cmdline = cmdlines[-1].strip()
         for name in ["kunit.enable", "kunit.filter_glob"]:
             cmdline = re.sub(r"(?:^|\s)" + re.escape(name) + r"=\S+", "", cmdline).strip()
         cmdline += " kunit.enable=1 kunit.filter_glob=crystal-sddc-*"
-    run(["scripts/config", "--file", str(defconfig), "--set-str", "CMDLINE",
-         cmdline], kernel)
+        run(["scripts/config", "--file", str(defconfig), "--set-str", "CMDLINE",
+             cmdline], kernel)
     for option in ["ZRAM", "ZSMALLOC"]:
         run(["scripts/config", "--file", str(defconfig), "--enable", option], kernel)
     for option in ["ZRAM_DEF_COMP_LZO", "ZRAM_DEF_COMP_LZORLE", "ZRAM_DEF_COMP_LZ4",
@@ -203,8 +202,11 @@ def verify(kernel, report, profile="baseline"):
             if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
                 missing.append("Actual Crystal source lacks the reviewed overlay chain: " + name)
     cmdline = next((line for line in actual if line.startswith('CONFIG_CMDLINE="')), "")
-    if "workqueue.unbound_cpus=0-5" not in cmdline:
-        missing.append("Native early workqueue CPU mask boot parameter")
+    if "workqueue.unbound_cpus=" in cmdline:
+        selected.append("Kernel command line must not expose workqueue.unbound_cpus")
+    wq_source = (kernel / "kernel/workqueue.c").read_text(encoding="utf-8")
+    if version == "6.6.118" and "default_unbound" not in wq_source:
+        missing.append("Native early workqueue CPU mask in kernel/workqueue.c")
     if "CONFIG_CMDLINE_FORCE=y" in actual:
         selected.append("Kernel command line must extend the bootloader arguments")
     selected += unexpected_sddc_options(actual, profile)

@@ -15,12 +15,12 @@
     },
     "patches/2900e738109db0b1c6105eca24daf4d48869a9cb.patch": {
       "file": "patches/bbrv3-6.6.118.patch",
-      "sha256": "9a2951bbbcd67897e5ff791f687698a0aaa785c4646e850c9d096a3192e8ab84",
+      "sha256": "70c192ef0ed0087f57e28324e7af3447362f1e4e3d8e5afe17d5236df4e3566b",
       "adaptation": "Use the original 6.6.118 BBRv3 port from the reviewed series."
     },
     "patches/le9uo-6.6.89.patch": {
       "file": "patches/le9uo-6.6.118.patch",
-      "sha256": "3359d5dd8547e1fae7a295e0fd85be1b215f5a8deea3eba96d8b2b6d5a0d25d4",
+      "sha256": "1eb6f106bb0e48edfa48e23a65f3b91cdc2aa78f60722d406e9a913af2235699",
       "adaptation": "Preserve proactive_swappiness and all OEM fields; use only the 6.6.118 padding byte after reclaim_idx."
     },
     "patches/cpuidle-refinement-6.6.89.patch": {
@@ -63,6 +63,11 @@
       "file": "patches/psi-cgroup-rtpoll-6.6.152.patch",
       "sha256": "2baa036c3a4fe095761b8e7e2cd4b4f3bd8acbc5cfb30c93edb75fdaee64c07d",
       "source": "https://git.kernel.org/stable/c/310b5a537a78c358a4cd244bd767c1a517a05459"
+    },
+    {
+      "file": "patches/workqueue-default-unbound-0-5-6.6.patch",
+      "sha256": "2b563655acc8e334fd09cf024b4047d9a1946dc17ee5ec20bbbc0d01383dfcf4",
+      "source": "local: default unbound workqueue cpumask 0-5 without cmdline mutation"
     }
   ]
 }

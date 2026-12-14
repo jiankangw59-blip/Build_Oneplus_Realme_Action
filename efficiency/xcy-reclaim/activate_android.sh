@@ -2,13 +2,12 @@
 set -eu
 
 state=${0%/*}
-policy=/dev/xcy_reclaim_policy
 scene=/data/user/0/com.omarea.vtools/files/xiaocaiye_a11y_state
 control=/data/adb/modules/xiaocaiye/XiaoCaiYe/control_impl.sh
 boot=$(cat /proc/sys/kernel/random/boot_id)
 
 enrolled() {
-    [ -c "$policy" ] && [ -x "$state/bind_traffic" ] &&
+    [ -x "$state/bind_traffic" ] && "$state/bind_traffic" probe >/dev/null 2>&1 &&
     [ -f "$state/active-kernel" ] && [ ! -L "$state/active-kernel" ] || return 1
     notes=$(sha256sum /sys/kernel/notes) || return 1
     grep -Fqx "${notes%% *}" "$state/active-kernel"
@@ -30,6 +29,11 @@ framework_ready() {
     [ -f "$scene" ] && [ ! -L "$scene" ] &&
     grep -Fqx 'version=1' "$scene" &&
     grep -Fqx 'source=scene_accessibility' "$scene" || return 1
+    if status=$("$state/bind_traffic" status 2>/dev/null); then
+        printf '%s\n' "$status" | grep -Fqx 'publisher_connected=1' &&
+        printf '%s\n' "$status" | grep -Fqx 'events_connected=1'
+        return $?
+    fi
     server=$(pidof system_server) || return 1
     case "$server" in ''|*[!0-9]*) return 1 ;; esac
     fds=$(ls -l "/proc/$server/fd") || return 1
@@ -47,7 +51,7 @@ activate() {
             return 0
         fi
     fi
-    printf 'disable\n' > "$policy" || return 1
+    "$state/bind_traffic" disable || return 1
     record_phase fallback || return 1
     if ! pidof proc_guardd >/dev/null 2>&1; then
         /system/bin/sh "$control" start-legacy-proc-guard 9>&-
@@ -76,7 +80,7 @@ case "${1:-}" in
                 fi
                 ;;
             deactivate)
-                printf 'disable\n' > "$policy"
+                "$state/bind_traffic" disable
                 record_phase stopped
                 ;;
         esac

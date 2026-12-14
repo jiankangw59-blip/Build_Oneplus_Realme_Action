@@ -435,7 +435,7 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
 +			pgdat->kcompress->kcompressd = kthread_create_on_node(
 +				kcompressd, pgdat, nid, "kcompressd%d", nid);
 +
-+			printk(KERN_INFO "Kcompressd-Unofficial 0.5 by Masahito Suzuki (forked from Kcompressd by Qun-Wei Lin from MediaTek)\n");
++			pr_debug("Kcompressd-Unofficial 0.5\n");
 +
 + 			if (IS_ERR(pgdat->kcompress->kcompressd)) {
 +				pr_warn("Failed to start kcompressd on node %d: %ld\n",
@@ -443,11 +443,11 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
 + 				pgdat->kcompress->kcompressd = NULL;
 +				/* kswapd continues without kcompressd */
 + 			} else {
-+				pr_info("kcompressd started successfully on node %d\n", nid);
++				pr_debug("kcompressd started successfully on node %d\n", nid);
 + 				wake_up_process(pgdat->kcompress->kcompressd);
 + 			}
 +		} else {
-+			pr_info("kcompressd disabled on node %d\n", nid);
++			pr_debug("kcompressd disabled on node %d\n", nid);
 + 		}
 +	}
 + 

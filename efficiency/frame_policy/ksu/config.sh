@@ -60,18 +60,18 @@ apply_dir() {
             fi
         fi
         apply_touched=1
-        if [ -c /dev/frame_policy ]; then "$controller" disable >/dev/null || return 1; fi
+        if "$controller" probe >/dev/null 2>&1; then "$controller" disable >/dev/null || return 1; fi
         rm -f "$state/applied-boot"
         resume_owned_legacy
         return $?
     fi
     [ "$(getprop ro.product.model)" = PLQ110 ] || { fail '设备型号不匹配'; return 1; }
-    [ -c /dev/frame_policy ] || { fail '当前内核没有原生帧调度接口'; return 1; }
+    "$controller" probe >/dev/null 2>&1 || { fail '当前内核没有原生帧调度接口'; return 1; }
     library=$(sha256sum /system/lib64/libgui.so)
     [ "${library%% *}" = "$(cat "$module/defaults/libgui.sha256")" ] || {
         fail '系统版本已变化，请更新配置包'; return 1;
     }
-    native=$(cat /dev/frame_policy) || return 1
+    native=$("$controller" status) || return 1
     flags=$(od -An -tu1 -j4 -N1 "$chosen/config.bin")
     if [ "$((flags & 2))" != 0 ] && ! printf '%s\n' "$native" | grep -q 'features=.*gpu_file_credentials'; then
         fail '当前内核未包含 GPU 权限修复，请先关闭 gpu'; return 1
@@ -136,15 +136,15 @@ apply_dir() {
     return 0
 }
 status() {
-    if [ -c /dev/frame_policy ]; then
-        cat /dev/frame_policy
-        if ! grep -q 'features=.*fps_per_game' /dev/frame_policy; then
+    if native=$("$controller" status 2>/dev/null); then
+        printf '%s\n' "$native"
+        if ! printf '%s\n' "$native" | grep -q 'features=.*fps_per_game'; then
             echo 'module_note=当前内核只应用全局帧率，逐游戏帧率与跨簇规则尚未应用'
         fi
-        if ! grep -q 'features=.*scene_table' /dev/frame_policy; then
+        if ! printf '%s\n' "$native" | grep -q 'features=.*scene_table'; then
             echo 'module_note=当前内核只支持基础全局 Scene 频率模板'
         fi
-        if ! grep -q 'features=.*fas_tuning' /dev/frame_policy; then
+        if ! printf '%s\n' "$native" | grep -q 'features=.*fas_tuning'; then
             echo 'module_note=当前内核缺少 FAS 调优接口，启用前需要包含 fas_tuning 的内核'
         fi
     else
@@ -167,7 +167,7 @@ commit_current() {
 }
 recover_current() {
     if ! apply_dir "$1"; then
-        if [ ! -c /dev/frame_policy ] || "$controller" disable >/dev/null 2>&1; then
+        if ! "$controller" probe >/dev/null 2>&1 || "$controller" disable >/dev/null 2>&1; then
             rm -f "$state/applied-boot"
             resume_owned_legacy || return 1
         else
@@ -180,7 +180,7 @@ stop_owned_native() {
     this_boot=$(cat /proc/sys/kernel/random/boot_id) || return 1
     for marker in applied-boot suspended-legacy-boot; do
         if [ -f "$state/$marker" ] && [ "$(cat "$state/$marker")" = "$this_boot" ]; then
-            if [ -c /dev/frame_policy ]; then "$controller" disable >/dev/null || return 1; fi
+            if "$controller" probe >/dev/null 2>&1; then "$controller" disable >/dev/null || return 1; fi
             rm -f "$state/applied-boot"
             return 0
         fi

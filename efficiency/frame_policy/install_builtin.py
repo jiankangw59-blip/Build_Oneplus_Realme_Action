@@ -37,7 +37,37 @@ def install(kernel, for_kunit=False):
     for path, line in additions.items():
         text = path.read_text(encoding="utf-8")
         if line not in text.splitlines():
-            path.write_text(text.rstrip() + "\n" + line + "\n", encoding="utf-8", newline="\n")
+            with open(path, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(text.rstrip() + "\n" + line + "\n")
+    if not for_kunit:
+        sys_c = kernel / "kernel/sys.c"
+        sys_text = sys_c.read_text(encoding="utf-8")
+        if "frame_policy_try_prctl(" not in sys_text:
+            inc_anchor = "#include <linux/prctl.h>\n"
+            inc_line = (
+                "#ifdef CONFIG_FRAME_POLICY\n"
+                '#include "sched/frame_policy/frame_policy_uapi.h"\n'
+                "extern long frame_policy_try_prctl(int option, unsigned long arg2,\n"
+                "\t\t\t\t   unsigned long arg3, unsigned long arg4,\n"
+                "\t\t\t\t   unsigned long arg5);\n"
+                "#endif\n"
+            )
+            seam = "\terror = 0;\n\tswitch (option) {\n"
+            hook = (
+                "#ifdef CONFIG_FRAME_POLICY\n"
+                "\tif (unlikely(option == FP_PRCTL_OPEN_FD)) {\n"
+                "\t\tlong fp_rc = frame_policy_try_prctl(option, arg2, arg3, arg4, arg5);\n"
+                "\t\tif (fp_rc != -ENOSYS)\n"
+                "\t\t\treturn fp_rc;\n"
+                "\t}\n"
+                "#endif\n"
+            )
+            if sys_text.count(inc_anchor) != 1 or sys_text.count(seam) != 1:
+                raise SystemExit("Cannot locate unique prctl seam in kernel/sys.c")
+            sys_text = sys_text.replace(inc_anchor, inc_anchor + inc_line, 1)
+            sys_text = sys_text.replace(seam, hook + seam, 1)
+            with open(sys_c, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(sys_text)
 
 
 if __name__ == "__main__":

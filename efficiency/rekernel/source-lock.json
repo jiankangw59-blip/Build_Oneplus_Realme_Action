@@ -19,12 +19,13 @@
     "commit": "0e47686327464c7612f34b5feee5119793635ae7",
     "source_path": "patch/rekernel-builtin.patch",
     "file": "builtin.patch",
-    "sha256": "f08807fa487e10d85712651d794ffca48803f5fbd4e0f39e6969986498f8d31b",
+    "sha256": "516358a8a894bbe34fca41663bb52f720e3349aaa6e58dd9caeb929c73b41740",
     "patched_files": {
       "Kconfig": "38deaaed8c7c078bff9bef7324e6a089bdb686f89b4383605c331181e238cb3f",
       "Makefile": "0d73962c762d53cbaca73d22639c228a5e370851a69f811eb7ce620bc9cb91f9",
-      "rekernel_binder.c": "153820525d3aeb591350225385497fc46588699c2e68a5c723452c5005436ed1",
-      "rekernel_main.c": "98f93300ffcff80155871e141ee0b223d5a03be3ff4e855a827bc598e101a282"
+      "rekernel_binder.c": "7c7e472719742c53872073ce135a256ad6c5951e1be5d5533e92f80fb90c23ef",
+      "rekernel_main.c": "54ba35164e97a06aa9ee8c96c1b7d39824e9c80f25e550fd1e0edcfbe7e634b9",
+      "rekernel_netlink.c": "933c1ca91e87feef00fe5837f3e41723d5a063a6c7244ea563101de4e29f156a"
     }
   }
 }

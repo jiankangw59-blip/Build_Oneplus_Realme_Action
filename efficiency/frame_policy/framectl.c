@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/vfs.h>
@@ -25,10 +26,37 @@
 
 #ifndef FRAME_POLICY_DEVICE
 #define FRAME_POLICY_DEVICE "/dev/frame_policy"
+#define FRAME_POLICY_USE_PRCTL 1
 #endif
 #ifndef FRAME_GPU_ROOT
 #define FRAME_GPU_ROOT "/sys/class/kgsl/kgsl-3d0"
 #endif
+
+static int open_frame_policy_fd(int flags)
+{
+#ifdef FRAME_POLICY_USE_PRCTL
+	int fd = prctl(FP_PRCTL_OPEN_FD, (unsigned long)FP_MAGIC_LO,
+		       (unsigned long)FP_MAGIC_HI, 0UL, 0UL);
+	if (fd >= 0)
+		return fd;
+	if (errno != EINVAL)
+		return -1;
+#endif
+	return open(FRAME_POLICY_DEVICE, flags);
+}
+
+static FILE *open_frame_policy_stream(void)
+{
+	int fd = open_frame_policy_fd(O_RDONLY | O_CLOEXEC);
+	FILE *file;
+
+	if (fd < 0)
+		return NULL;
+	file = fdopen(fd, "r");
+	if (!file)
+		close(fd);
+	return file;
+}
 _Static_assert(sizeof(struct fp_fas_tuning) == 80, "FAS tuning ABI must be 80 bytes");
 _Static_assert(sizeof(struct fp_fas_tuning_ext) == 88, "Extended FAS tuning must be 88 bytes");
 _Static_assert(sizeof(struct fp_scene_aux_table) <= 65536, "Scene aux body bound");
@@ -46,7 +74,7 @@ static void empty_aux(struct fp_scene_aux_table *table)
 
 static int aux_capability(unsigned long long *epoch, const struct fp_scene_aux_table *table)
 {
-	FILE *file = fopen(FRAME_POLICY_DEVICE, "re");
+	FILE *file = open_frame_policy_stream();
 	char line[2048];
 	int found = 0;
 	bool invalid = false;
@@ -220,7 +248,7 @@ static int handle_aux(const char *path, bool load)
 	if (table->profile_count && !epoch) { fprintf(stderr, "Scene table epoch is unavailable\n"); goto out; }
 	table->expected_scene_epoch = table->profile_count ? epoch : 0;
 	if (!fp_scene_aux_table_valid(table, true)) goto out;
-	device = open(FRAME_POLICY_DEVICE, O_RDWR | O_CLOEXEC);
+	device = open_frame_policy_fd(O_RDWR | O_CLOEXEC);
 	request.length = sizeof(*table);
 	request.user_ptr = (uintptr_t)table;
 	if (device < 0 || ioctl(device, FP_SCENE_AUX, &request) < 0) { perror("load Scene aux"); goto out; }
@@ -257,7 +285,7 @@ static int read_fas_tuning(const char *path, struct fp_fas_tuning_ext *tuning, s
 /* Read-only capability gate; never probe by changing a live configuration. */
 static int require_fas_tuning(bool extended)
 {
-	FILE *input = fopen(FRAME_POLICY_DEVICE, "re");
+	FILE *input = open_frame_policy_stream();
 	char line[2048];
 	int found = 0, found_limit = !extended;
 
@@ -819,14 +847,21 @@ int main(int argc, char **argv)
 		return 1;
 	if (check_fas)
 		return 0;
+	if (argc == 2 && !strcmp(argv[1], "probe")) {
+		device = open_frame_policy_fd(O_RDONLY | O_CLOEXEC);
+		if (device < 0)
+			return 1;
+		close(device);
+		return 0;
+	}
 	if (argc < 2 || argc > 3 ||
 	    (strcmp(argv[1], "status") && strcmp(argv[1], "disable") &&
 	     !(argc == 3 && (!strcmp(argv[1], "load") || !strcmp(argv[1], "load-rules") ||
 			    !strcmp(argv[1], "load-scene") || load_fas)))) {
-		fprintf(stderr, "Usage: %s status | disable | load CONFIG.bin | load-rules RULES.bin | load-scene TABLE.bin | load-fas TUNING.bin | check-fas TUNING.bin | load-aux AUX.bin | check-aux AUX.bin\n", argv[0]);
+		fprintf(stderr, "Usage: %s probe | status | disable | load CONFIG.bin | load-rules RULES.bin | load-scene TABLE.bin | load-fas TUNING.bin | check-fas TUNING.bin | load-aux AUX.bin | check-aux AUX.bin\n", argv[0]);
 		return 2;
 	}
-	device = open(FRAME_POLICY_DEVICE, O_RDWR | O_CLOEXEC);
+	device = open_frame_policy_fd(O_RDWR | O_CLOEXEC);
 	if (device < 0) {
 		perror("open frame policy");
 		return 1;

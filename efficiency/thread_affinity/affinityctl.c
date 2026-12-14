@@ -7,10 +7,23 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <unistd.h>
+#include "ace6_affinity_uapi.h"
 #include "adaptive_watch.h"
 
 #define DEVICE "/dev/ace6_thread_affinity"
+
+static int open_affinity_fd(int flags)
+{
+	int fd = prctl(ACE6_AFF_PRCTL_OPEN_FD, (unsigned long)ACE6_AFF_MAGIC_LO,
+		       (unsigned long)ACE6_AFF_MAGIC_HI, 0UL, 0UL);
+	if (fd >= 0)
+		return fd;
+	if (errno != EINVAL)
+		return -1;
+	return open(DEVICE, flags);
+}
 #define MAX_BYTES (512 * 1024)
 #define MAX_PROFILES 512
 #define STATUS_BYTES 1536
@@ -221,7 +234,7 @@ static size_t append_source(char *buffer, size_t used, const char *dir, size_t t
 
 static ssize_t read_status(char *data, size_t size)
 {
-	int fd = open(DEVICE, O_RDONLY | O_CLOEXEC);
+	int fd = open_affinity_fd(O_RDONLY | O_CLOEXEC);
 	int saved_errno;
 	ssize_t n;
 
@@ -281,6 +294,13 @@ int main(int argc, char **argv)
 	ssize_t n;
 	int fd;
 
+	if (argc == 2 && !strcmp(argv[1], "probe")) {
+		fd = open_affinity_fd(O_RDONLY | O_CLOEXEC);
+		if (fd < 0)
+			return 1;
+		close(fd);
+		return 0;
+	}
 	if (argc == 2 && !strcmp(argv[1], "status"))
 		return status();
 	if ((argc == 2 || argc == 4) && !strcmp(argv[1], "watch"))
@@ -333,7 +353,7 @@ int main(int argc, char **argv)
 		free(buffer);
 		return status;
 	}
-	fd = open(DEVICE, O_WRONLY | O_CLOEXEC);
+	fd = open_affinity_fd(O_WRONLY | O_CLOEXEC);
 	if (fd < 0) {
 		perror(DEVICE);
 		return 1;

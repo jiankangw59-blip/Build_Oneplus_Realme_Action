@@ -3407,7 +3407,7 @@ static int __init crystal_hybridswap_init(void)
 		return ret;
 	}
 
-	pr_info("zram data plane compatibility framework initialized\n");
+	pr_debug("zram data plane compatibility framework initialized\n");
 	return 0;
 }
 
@@ -3427,7 +3427,7 @@ static void __exit crystal_hybridswap_exit(void)
 	}
 
 	crystal_hybridswap_debugfs_exit();
-	pr_info("zram data plane compatibility framework exited\n");
+	pr_debug("zram data plane compatibility framework exited\n");
 }
 
 module_init(crystal_hybridswap_init);

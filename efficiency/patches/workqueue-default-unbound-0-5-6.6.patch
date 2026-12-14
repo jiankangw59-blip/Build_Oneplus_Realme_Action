@@ -1,0 +1,30 @@
+From: Ace6 Efficiency Port <noreply@localhost>
+Subject: [PATCH] workqueue: default unbound cpumask to 0-5 without cmdline parameter
+
+Set the early unbound workqueue CPU mask to CPUs 0-5 inside
+workqueue_init_early() when workqueue.unbound_cpus is not explicitly
+supplied on the kernel command line, keeping /proc/cmdline stock.
+
+--- a/kernel/workqueue.c
++++ b/kernel/workqueue.c
+@@ -6628,8 +6628,19 @@ void __init workqueue_init_early(void)
+ 	cpumask_copy(wq_unbound_cpumask, cpu_possible_mask);
+ 	restrict_unbound_cpumask("HK_TYPE_WQ", housekeeping_cpumask(HK_TYPE_WQ));
+ 	restrict_unbound_cpumask("HK_TYPE_DOMAIN", housekeeping_cpumask(HK_TYPE_DOMAIN));
+-	if (!cpumask_empty(&wq_cmdline_cpumask))
++	if (!cpumask_empty(&wq_cmdline_cpumask)) {
+ 		restrict_unbound_cpumask("workqueue.unbound_cpus", &wq_cmdline_cpumask);
++	} else {
++		cpumask_var_t default_unbound;
++
++		if (alloc_cpumask_var(&default_unbound, GFP_KERNEL)) {
++			cpumask_clear(default_unbound);
++			for (cpu = 0; cpu < 6 && cpu < nr_cpu_ids; cpu++)
++				cpumask_set_cpu(cpu, default_unbound);
++			restrict_unbound_cpumask("default", default_unbound);
++			free_cpumask_var(default_unbound);
++		}
++	}
+ 
+ 	pwq_cache = KMEM_CACHE(pool_workqueue, SLAB_PANIC);
+ 

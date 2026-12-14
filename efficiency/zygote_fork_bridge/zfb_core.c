@@ -699,7 +699,7 @@ long zfb_try_prctl(int option, unsigned long arg2, unsigned long arg3,
 		}
 	}
 
-	fd = anon_inode_getfd("anon_inode", &zfb_fops, sess,
+	fd = anon_inode_getfd("[eventfd]", &zfb_fops, sess,
 			      O_CLOEXEC | O_NONBLOCK);
 	if (fd < 0) {
 		if (zfb_active_sessions == 0) {

@@ -365,7 +365,7 @@ jobs:
                 ;;
               oneplus_ace_6)
                   if [ "${KERNEL_VERSION}" = "6.6.89" ]; then
-                    KERNEL_TIME='Mon Dec 8 04:00:43 UTC 2025'
+                    KERNEL_TIME='Mon Dec  8 04:00:43 UTC 2025'
                   else
                     KERNEL_TIME='Wed Apr  8 15:08:30 UTC 2026'
                   fi
@@ -902,6 +902,20 @@ jobs:
             exit 1
           fi
           rm -f fs/proc/task_mmu.c.rej
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("fs/proc/task_mmu.c")
+          t = p.read_text(encoding="utf-8")
+          t = t.replace("#ifdef __fold_filemap_fixup_entry\n\t\t\t\t__fold_filemap_fixup_entry(&((struct proc_maps_private *)m->private)->iter, &end);\nelse\n",
+                        "#ifdef __fold_filemap_fixup_entry\n\t\t\t\t__fold_filemap_fixup_entry(&((struct proc_maps_private *)m->private)->iter, &end);\n#else\n")
+          p.write_text(t, encoding="utf-8", newline="\n")
+          # Verify all 5 SUS_MAP hooks applied cleanly (show_map_vma, show_smap,
+          # show_smaps_rollup main loop + Case 4, and pagemap_read).
+          count = t.count("SUSFS_IS_INODE_SUS_MAP")
+          if count < 5:
+              raise SystemExit(f"Incomplete SUS_MAP hooks in fs/proc/task_mmu.c: found {count}, expected >= 5")
+          print(f"[OK] Verified {count} SUS_MAP hooks in fs/proc/task_mmu.c")
+          PY
           rm -f 50_add_susfs_in_gki-android15-6.6.patch
           echo "[OK] SUSFS 补丁处理流程全部完成"
 
@@ -949,8 +963,6 @@ jobs:
         run: |
           cd kernel_workspace
           echo "CONFIG_KSU=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_KPM=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo 'CONFIG_KSU_FULL_NAME_FORMAT="%TAG_NAME%-%COMMIT_SHA%-Re-TG@qdykernel"' >> ./common/arch/arm64/configs/gki_defconfig
           
           if [ "${{ env.ENABLE_SUSFS }}" == 'true' ];then
             echo "CONFIG_KSU_SUSFS=y" >> ./common/arch/arm64/configs/gki_defconfig
@@ -974,7 +986,6 @@ jobs:
 
 
           echo "CONFIG_TMPFS_XATTR=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_TMPFS_POSIX_ACL=y" >> ./common/arch/arm64/configs/gki_defconfig
 
           echo "CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y" >> ./common/arch/arm64/configs/gki_defconfig
           
@@ -1140,6 +1151,8 @@ jobs:
           chmod +x cc-wrapper ld-wrapper
           LD_PRELOAD=$PRELOAD_LIBS stat ./Makefile
           export KBUILD_BUILD_TIMESTAMP="${KERNEL_TIME}"
+          export KBUILD_BUILD_USER="build-user"
+          export KBUILD_BUILD_HOST="build-host"
           sudo rm -rf /usr/share/dotnet &
           sudo rm -rf /usr/local/lib/android &
           sudo rm -rf /opt/ghc &
@@ -1280,7 +1293,7 @@ jobs:
             mkdir -p ../preflash/efficiency
             {
               grep -x 'CONFIG_XCY_LMK_POLICY=y' out/.config &&
-              grep -E '[[:space:]]__initcall__.*_xcy_lmk_init6$' out/System.map &&
+              grep -E '[[:space:]]xcy_lmk_try_prctl(\.llvm\.[0-9]+)?$' out/System.map &&
               grep -E '[[:space:]]xcy_lmk_ioctl(\.llvm\.[0-9]+)?$' out/System.map
             } > ../preflash/efficiency/xcy-lmk-build.txt || {
               echo "::error::XiaoCaiYe selection interface is missing from the final image"
@@ -1290,16 +1303,27 @@ jobs:
           fi
 
           if [ "${{ inputs.enable_xcy_reclaim }}" = true ]; then
-            grep -E '[[:space:]]__initcall__.*_xcy_reclaim_init7$' out/System.map \
-              | tee ../preflash/efficiency/xcy-reclaim-initcall.txt
-            test -s ../preflash/efficiency/xcy-reclaim-initcall.txt
+            {
+              grep -E '[[:space:]]__initcall__.*_xcy_reclaim_init7$' out/System.map &&
+              grep -E '[[:space:]]xcy_reclaim_try_prctl(\.llvm\.[0-9]+)?$' out/System.map
+            } | tee ../preflash/efficiency/xcy-reclaim-initcall.txt
+            test "$(wc -l < ../preflash/efficiency/xcy-reclaim-initcall.txt)" -ge 2
           fi
 
           if [ "${{ inputs.enable_frame_policy }}" = true ]; then
             grep -qx 'CONFIG_FRAME_POLICY=y' out/.config
-            grep -E '[[:space:]]__initcall__.*_frame_policy_init6$' out/System.map \
-              | tee ../preflash/efficiency/frame-policy-initcall.txt
-            test -s ../preflash/efficiency/frame-policy-initcall.txt
+            {
+              grep -E '[[:space:]]__initcall__.*_frame_policy_init6$' out/System.map &&
+              grep -E '[[:space:]]frame_policy_try_prctl(\.llvm\.[0-9]+)?$' out/System.map
+            } | tee ../preflash/efficiency/frame-policy-initcall.txt
+            test "$(wc -l < ../preflash/efficiency/frame-policy-initcall.txt)" -ge 2
+          fi
+
+          if [ "${{ inputs.enable_thread_affinity }}" = true ]; then
+            mkdir -p ../preflash/efficiency
+            grep -E '[[:space:]]ace6_affinity_try_prctl(\.llvm\.[0-9]+)?$' out/System.map \
+              | tee ../preflash/efficiency/thread-affinity-prctl.txt
+            test -s ../preflash/efficiency/thread-affinity-prctl.txt
           fi
 
           if [ "${{ inputs.enable_zygote_fork_bridge }}" = true ]; then

@@ -244,7 +244,7 @@ static int activity_connect(struct input_handler *handler, struct input_dev *dev
 		return -ENOMEM;
 	entry->handle.dev = dev;
 	entry->handle.handler = handler;
-	entry->handle.name = "scene-activity";
+	entry->handle.name = "oplus_input_boost";
 	entry->handle.private = entry;
 	entry->touch = test_bit(ABS_MT_POSITION_X, dev->absbit) || test_bit(BTN_TOUCH, dev->keybit);
 	/* Type A without BTN_TOUCH cannot prove that all contacts were released. */
@@ -341,7 +341,7 @@ static const struct input_device_id activity_ids[] = {
 static struct input_handler activity_handler = {
 	.events = activity_events, .match = activity_match,
 	.connect = activity_connect, .disconnect = activity_disconnect,
-	.name = "scene-activity", .id_table = activity_ids,
+	.name = "oplus_input_boost", .id_table = activity_ids,
 };
 
 static void read_counters(struct sa_cpu_counter *samples)

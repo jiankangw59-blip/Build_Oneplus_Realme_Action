@@ -229,17 +229,6 @@ diff --git a/mm/Kconfig b/mm/Kconfig
  
  config HAVE_MEMBLOCK_PHYS_MAP
  	bool
-diff --git a/mm/mm_init.c b/mm/mm_init.c
---- a/mm/mm_init.c
-+++ b/mm/mm_init.c
-@@ -2858,6 +2858,7 @@
- 		, K(totalhigh_pages())
- #endif
- 		);
-+	printk(KERN_INFO "le9 Unofficial (le9uo) working set protection 1.14 by Masahito Suzuki (forked from hakavlad's original le9 patch)\n");
- }
- 
- /*
 diff --git a/mm/vmscan.c b/mm/vmscan.c
 --- a/mm/vmscan.c
 +++ b/mm/vmscan.c

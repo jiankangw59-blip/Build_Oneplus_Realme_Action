@@ -3040,7 +3040,7 @@ static int __comp_algorithm_store(struct zram *zram, u32 prio, const char *buf)
 	 * 外没有任何挽回时机。次级压缩算法（recomp_algorithm）不受影响。
 	 */
 	if (prio == ZRAM_PRIMARY_COMP) {
-		pr_info("comp_algorithm: primary compressor locked to \"%s\"\n",
+		pr_debug("comp_algorithm: primary compressor locked to \"%s\"\n",
 			default_compressor);
 		return -EPERM;
 	}

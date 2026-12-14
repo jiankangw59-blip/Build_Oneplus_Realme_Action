@@ -157,12 +157,8 @@ static noinline void ksu_susfs_register_new_types(struct selinux_policy *old,
         struct type_datum *type = new->policydb.type_val_to_struct[index];
         const char *name = new->policydb.sym_val_to_name[SYM_TYPES][index];
 
-        if (type && name && !type->attribute) {
-            int rc = susfs_add_sus_type(name, type->value);
-            if (rc)
-                pr_warn_ratelimited("failed to register sus type %s (%u): %d\\n",
-                                    name, type->value, rc);
-        }
+        if (type && name && !type->attribute)
+            (void)susfs_add_sus_type(name, type->value);
     }
 }
 #endif
@@ -198,22 +194,15 @@ static noinline void ksu_susfs_register_new_types(struct selinux_policy *old,
         if name == "apply_kernelsu_rules":
             start = body.index("    backup_sepolicy = ksu_dup_sepolicy(old_pol);")
             end = body.index("    pol = ksu_dup_sepolicy(old_pol);", start)
-            body = body[:start] + """    /* Capture once, before any KSU or module policy mutations. */
+            body = body[:start] + """    /* Capture once while the loaded policy is still clean (pre-KSU/module). */
     if (!smp_load_acquire(&backup_sepolicy)) {
-        static bool backup_sepolicy_attempted;
-
-        if (!backup_sepolicy_attempted) {
+        if (old_pol->latest_granting <= 1) {
             struct selinux_policy *snapshot = ksu_dup_sepolicy(old_pol);
 
-            backup_sepolicy_attempted = true;
-            if (IS_ERR(snapshot)) {
-                pr_err("failed to create backup sepolicy: %ld\\n", PTR_ERR(snapshot));
-            } else {
+            if (!IS_ERR(snapshot)) {
                 /* ksu_dup_sepolicy copies the pointer; never retain the live table. */
                 snapshot->sidtab = NULL;
                 smp_store_release(&backup_sepolicy, snapshot);
-                pr_debug("SELinux clean snapshot ready: generation=%u types=%u\\n",
-                         snapshot->latest_granting, snapshot->policydb.p_types.nprim);
             }
         }
     }

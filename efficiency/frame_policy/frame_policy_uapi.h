@@ -6,6 +6,9 @@
 #include <linux/types.h>
 
 #define FP_ABI 4
+#define FP_PRCTL_OPEN_FD 0x46504f01
+#define FP_MAGIC_LO      0x6672616d655f706fULL /* "frame_po" */
+#define FP_MAGIC_HI      0x362e365f63746c31ULL /* "6.6_ctl1" */
 #define FP_MAX_CPUS 4
 #define FP_MAX_MARGINS 8
 #define FP_MAX_RATES 8

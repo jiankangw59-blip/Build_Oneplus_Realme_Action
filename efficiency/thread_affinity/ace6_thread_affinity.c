@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Thread affinity policy. Fork/rename event model from kstraccc/cpuset_hook.c. */
+#include <linux/anon_inodes.h>
 #include <linux/capability.h>
 #include <linux/binfmts.h>
 #include <linux/cgroup.h>
@@ -8,7 +9,6 @@
 #include <linux/hashtable.h>
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
-#include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -22,8 +22,10 @@
 #include <linux/threads.h>
 #include <linux/tracepoint.h>
 #include <linux/uaccess.h>
+#include <linux/user_namespace.h>
 #include <linux/workqueue.h>
 
+#include "ace6_affinity_uapi.h"
 #include "adaptive_policy.h"
 #include "frame_policy.h"
 
@@ -52,6 +54,7 @@ struct thread_lease {
 	struct task_struct *task;
 	struct affinity_state original;
 	struct affinity_state applied;
+	bool user_owned;
 };
 
 struct task_event {
@@ -326,7 +329,7 @@ static bool owns_affinity(const struct affinity_state *applied,
 
 static void restore_lease(struct thread_lease *lease)
 {
-	if (task_eligible(lease->task)) {
+	if (!lease->user_owned && task_eligible(lease->task)) {
 		struct affinity_state observed;
 
 		read_affinity(lease->task, &observed);
@@ -440,10 +443,12 @@ static void apply_task(struct task_struct *task, struct task_struct *parent, con
 			restore_mask(task, &original);
 		return;
 	}
+	if (lease && lease->user_owned)
+		return;
 	if (lease && !owns_affinity(&lease->applied, &observed)) {
-		/* Android or the application changed the mask since our last write. */
-		free_lease(lease);
-		lease = NULL;
+		/* Application explicitly set its own CPU affinity; respect it. */
+		lease->user_owned = true;
+		return;
 	}
 	cpuset_cpus_allowed(task, &allowed);
 	if (!cpumask_and(&effective, &allowed, requested)) {
@@ -953,7 +958,7 @@ static int capture_snapshot(struct task_snapshot *buffer,
 	collected = buffer->count;
 report:
 	if (ret)
-		pr_warn_ratelimited("ace6 affinity: %s snapshot failed: err=%d threads=%u collected=%u capacity=%u\n",
+		pr_debug("ace6 affinity: %s snapshot failed: err=%d threads=%u collected=%u capacity=%u\n",
 				    kind, ret, current_thread_count(), collected, buffer->capacity);
 	return ret;
 }
@@ -1206,12 +1211,24 @@ static const struct file_operations control_ops = {
 	.llseek = no_llseek,
 };
 
-static struct miscdevice control = {
-	.minor = MISC_DYNAMIC_MINOR,
-	.name = "ace6_thread_affinity",
-	.fops = &control_ops,
-	.mode = 0600,
-};
+static atomic_t affinity_ready = ATOMIC_INIT(0);
+
+long ace6_affinity_try_prctl(int option, unsigned long arg2, unsigned long arg3,
+			     unsigned long arg4, unsigned long arg5)
+{
+	if (option != ACE6_AFF_PRCTL_OPEN_FD)
+		return -ENOSYS;
+	if (arg2 != ACE6_AFF_MAGIC_LO || arg3 != ACE6_AFF_MAGIC_HI ||
+	    arg4 != 0 || arg5 != 0)
+		return -ENOSYS;
+	if (current_user_ns() != &init_user_ns ||
+	    !uid_eq(current_euid(), GLOBAL_ROOT_UID) ||
+	    !capable(CAP_SYS_ADMIN))
+		return -ENOSYS;
+	if (!atomic_read(&affinity_ready))
+		return -ENODEV;
+	return anon_inode_getfd("[eventfd]", &control_ops, NULL, O_RDWR | O_CLOEXEC);
+}
 
 static int __init affinity_init(void)
 {
@@ -1245,9 +1262,8 @@ static int __init affinity_init(void)
 		if (ret)
 			goto unregister;
 	}
-	ret = misc_register(&control);
-	if (!ret)
-		return 0;
+	atomic_set(&affinity_ready, 1);
+	return 0;
 unregister:
 	while (i--)
 		tracepoint_probe_unregister(hooks[i].tp, hooks[i].probe, NULL);
@@ -1264,7 +1280,7 @@ static void __exit affinity_exit(void)
 {
 	unsigned int i;
 
-	misc_deregister(&control);
+	atomic_set(&affinity_ready, 0);
 	for (i = 0; i < ARRAY_SIZE(hooks); i++)
 		tracepoint_probe_unregister(hooks[i].tp, hooks[i].probe, NULL);
 	tracepoint_synchronize_unregister();

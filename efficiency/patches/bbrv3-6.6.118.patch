@@ -340,46 +340,6 @@ index a19203586e84b..70f8a82ac72a0 100644
  /* These functions determine how the current flow behaves in respect of SACK
   * handling. SACK is negotiated with the peer, and therefore it can vary
   * between different flows.
-diff --git a/include/uapi/linux/inet_diag.h b/include/uapi/linux/inet_diag.h
-index 50655de04c9b6..c9d90462edb8e 100644
---- a/include/uapi/linux/inet_diag.h
-+++ b/include/uapi/linux/inet_diag.h
-@@ -229,8 +229,35 @@ struct tcp_bbr_info {
- 	__u32	bbr_min_rtt;		/* min-filtered RTT in uSec */
- 	__u32	bbr_pacing_gain;	/* pacing gain shifted left 8 bits */
- 	__u32	bbr_cwnd_gain;		/* cwnd gain shifted left 8 bits */
-+#ifndef __GENKSYMS__
-+	__u32	bbr_bw_hi_lsb;		/* lower 32 bits of bw_hi */
-+	__u32	bbr_bw_hi_msb;		/* upper 32 bits of bw_hi */
-+	__u32	bbr_bw_lo_lsb;		/* lower 32 bits of bw_lo */
-+	__u32	bbr_bw_lo_msb;		/* upper 32 bits of bw_lo */
-+	__u8	bbr_mode;		/* current bbr_mode in state machine */
-+	__u8	bbr_phase;		/* current state machine phase */
-+	__u8	unused1;		/* alignment padding; not used yet */
-+	__u8	bbr_version;		/* BBR algorithm version */
-+	__u32	bbr_inflight_lo;	/* lower short-term data volume bound */
-+	__u32	bbr_inflight_hi;	/* higher long-term data volume bound */
-+	__u32	bbr_extra_acked;	/* max excess packets ACKed in epoch */
-+#endif
- };
- 
-+#ifndef __GENKSYMS__
-+/* TCP BBR congestion control bbr_phase as reported in netlink/ss stats. */
-+enum tcp_bbr_phase {
-+	BBR_PHASE_INVALID		= 0,
-+	BBR_PHASE_STARTUP		= 1,
-+	BBR_PHASE_DRAIN			= 2,
-+	BBR_PHASE_PROBE_RTT		= 3,
-+	BBR_PHASE_PROBE_BW_UP		= 4,
-+	BBR_PHASE_PROBE_BW_DOWN		= 5,
-+	BBR_PHASE_PROBE_BW_CRUISE	= 6,
-+	BBR_PHASE_PROBE_BW_REFILL	= 7,
-+};
-+#endif
-+
- union tcp_cc_info {
- 	struct tcpvegas_info	vegas;
- 	struct tcp_dctcp_info	dctcp;
 diff --git a/include/uapi/linux/rtnetlink.h b/include/uapi/linux/rtnetlink.h
 index 63a0922937e72..38de18d921ea0 100644
 --- a/include/uapi/linux/rtnetlink.h
@@ -1779,7 +1739,7 @@ index 146792cd26fed..2bd17a8ae7569 100644
  		break;
  	case BBR_PROBE_RTT:
  		bbr->pacing_gain = BBR_UNIT;
-@@ -1012,144 +994,1431 @@ static void bbr_update_gains(struct sock *sk)
+@@ -1012,144 +994,1388 @@ static void bbr_update_gains(struct sock *sk)
  	}
  }
  
@@ -3155,36 +3115,6 @@ index 146792cd26fed..2bd17a8ae7569 100644
  	return tcp_sk(sk)->snd_ssthresh;
  }
  
-+#ifndef __GENKSYMS__
-+static enum tcp_bbr_phase bbr_get_phase(struct bbr *bbr)
-+{
-+	switch (bbr->mode) {
-+	case BBR_STARTUP:
-+		return BBR_PHASE_STARTUP;
-+	case BBR_DRAIN:
-+		return BBR_PHASE_DRAIN;
-+	case BBR_PROBE_BW:
-+		break;
-+	case BBR_PROBE_RTT:
-+		return BBR_PHASE_PROBE_RTT;
-+	default:
-+		return BBR_PHASE_INVALID;
-+	}
-+	switch (bbr->cycle_idx) {
-+	case BBR_BW_PROBE_UP:
-+		return BBR_PHASE_PROBE_BW_UP;
-+	case BBR_BW_PROBE_DOWN:
-+		return BBR_PHASE_PROBE_BW_DOWN;
-+	case BBR_BW_PROBE_CRUISE:
-+		return BBR_PHASE_PROBE_BW_CRUISE;
-+	case BBR_BW_PROBE_REFILL:
-+		return BBR_PHASE_PROBE_BW_REFILL;
-+	default:
-+		return BBR_PHASE_INVALID;
-+	}
-+}
-+#endif
-+
  static size_t bbr_get_info(struct sock *sk, u32 ext, int *attr,
 -			   union tcp_cc_info *info)
 +			    union tcp_cc_info *info)
@@ -3204,15 +3134,12 @@ index 146792cd26fed..2bd17a8ae7569 100644
 -		info->bbr.bbr_cwnd_gain		= bbr->cwnd_gain;
 +		struct bbr *bbr = bbr_ca(sk);
 +		struct tcp_bbr_info *bbr_info = &info->bbr;
-+		u64 bw, bw_hi, bw_lo;
++		u64 bw;
 +
 +		if (unlikely(!bbr))
 +			return 0;
 +
 +		bw = bbr_bw_bytes_per_sec(sk, bbr_bw(sk));
-+		bw_hi = bbr_bw_bytes_per_sec(sk, bbr_max_bw(sk));
-+		bw_lo = bbr->bw_lo == ~0U ?
-+			~0ULL : bbr_bw_bytes_per_sec(sk, bbr->bw_lo);
 +
 +		memset(bbr_info, 0, sizeof(*bbr_info));
 +		bbr_info->bbr_bw_lo		= (u32)bw;
@@ -3220,16 +3147,6 @@ index 146792cd26fed..2bd17a8ae7569 100644
 +		bbr_info->bbr_min_rtt		= bbr->min_rtt_us;
 +		bbr_info->bbr_pacing_gain	= bbr->pacing_gain;
 +		bbr_info->bbr_cwnd_gain		= bbr->cwnd_gain;
-+		bbr_info->bbr_bw_hi_lsb		= (u32)bw_hi;
-+		bbr_info->bbr_bw_hi_msb		= (u32)(bw_hi >> 32);
-+		bbr_info->bbr_bw_lo_lsb		= (u32)bw_lo;
-+		bbr_info->bbr_bw_lo_msb		= (u32)(bw_lo >> 32);
-+		bbr_info->bbr_mode		= bbr->mode;
-+		bbr_info->bbr_phase		= (__u8)bbr_get_phase(bbr);
-+		bbr_info->bbr_version		= (__u8)BBR_VERSION;
-+		bbr_info->bbr_inflight_lo	= bbr->inflight_lo;
-+		bbr_info->bbr_inflight_hi	= bbr->inflight_hi;
-+		bbr_info->bbr_extra_acked	= bbr_extra_acked(sk);
  		*attr = INET_DIAG_BBRINFO;
 -		return sizeof(info->bbr);
 +		return sizeof(*bbr_info);
@@ -3326,7 +3243,7 @@ index 146792cd26fed..2bd17a8ae7569 100644
  }
  
  module_init(bbr_register);
-@@ -1198,5 +2467,12 @@ MODULE_AUTHOR("Van Jacobson <vanj@google.com>");
+@@ -1198,5 +2467,11 @@ MODULE_AUTHOR("Van Jacobson <vanj@google.com>");
  MODULE_AUTHOR("Neal Cardwell <ncardwell@google.com>");
  MODULE_AUTHOR("Yuchung Cheng <ycheng@google.com>");
  MODULE_AUTHOR("Soheil Hassas Yeganeh <soheil@google.com>");
@@ -3338,7 +3255,6 @@ index 146792cd26fed..2bd17a8ae7569 100644
 +
  MODULE_LICENSE("Dual BSD/GPL");
  MODULE_DESCRIPTION("TCP BBR (Bottleneck Bandwidth and RTT)");
-+MODULE_VERSION(__stringify(BBR_VERSION));
 diff --git a/net/ipv4/tcp_cong.c b/net/ipv4/tcp_cong.c
 index 95dbb2799be46..f965b1a2e042e 100644
 --- a/net/ipv4/tcp_cong.c

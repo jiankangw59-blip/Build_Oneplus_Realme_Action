@@ -95,8 +95,8 @@ jobs:
           if binary[:6] != b'\x7fELF\x02\x01' or binary[18:20] != b'\xb7\x00':
               raise SystemExit('Client must be a little-endian ARM64 ELF')
           sources = ['efficiency/thread_affinity/' + name for name in (
-              'affinityctl.c', 'adaptive_watch.c', 'adaptive_watch.h', 'scene_context_wire.h',
-              'scene_provenance.h', 'test_scene_provenance.c')]
+              'ace6_affinity_uapi.h', 'affinityctl.c', 'adaptive_watch.c', 'adaptive_watch.h',
+              'scene_context_wire.h', 'scene_provenance.h', 'test_scene_provenance.c')]
           (output / 'source-commit.txt').write_text(source + '\n')
           (output / 'provenance.json').write_text(json.dumps({
               'source_commit': source,

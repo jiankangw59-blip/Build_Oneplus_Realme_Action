@@ -1,3 +1,4 @@
+#include <linux/anon_inodes.h>
 #include <linux/capability.h>
 #include <linux/compat.h>
 #include <linux/cred.h>
@@ -6,7 +7,6 @@
 #include <linux/fs_struct.h>
 #include <linux/fsnotify_backend.h>
 #include <linux/ktime.h>
-#include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
 #include <linux/pid.h>
@@ -17,12 +17,14 @@
 #include <linux/user_namespace.h>
 #include <linux/workqueue.h>
 
+#include "xcy_reclaim_channel.h"
 #include "xcy_reclaim_identity.h"
 #include "xcy_reclaim_lease.h"
 #include "xcy_reclaim_plan.h"
 #include "xcy_reclaim_policy.h"
 #include "xcy_reclaim_protection.h"
 #include "xcy_reclaim_traffic.h"
+#include "xcy_reclaim_uapi.h"
 
 #define XCY_CONFIG_DIR "/data/adb/XiaoCaiYe/proc_guard/"
 #define XCY_SYNC_DIR "/data/adb/feedmeboost-sync"
@@ -573,8 +575,29 @@ static long xcy_policy_ioctl(struct file *file, unsigned int command, unsigned l
 	return xcy_reclaim_traffic_bind(arg);
 }
 
+static ssize_t xcy_policy_read(struct file *file, char __user *buffer,
+			       size_t length, loff_t *pos)
+{
+	char status[128];
+	int len;
+	bool signals;
+
+	if (!uid_eq(current_euid(), GLOBAL_ROOT_UID) || current_user_ns() != &init_user_ns ||
+	    !capable(CAP_SYS_ADMIN))
+		return -EACCES;
+	mutex_lock(&policy_lock);
+	signals = allow_signals;
+	mutex_unlock(&policy_lock);
+	len = scnprintf(status, sizeof(status),
+			"publisher_connected=%d\nevents_connected=%d\nallow_signals=%d\n",
+			xcy_reclaim_channel_connected() ? 1 : 0,
+			xcy_reclaim_events_connected() ? 1 : 0,
+			signals ? 1 : 0);
+	return simple_read_from_buffer(buffer, length, pos, status, len);
+}
+
 static const struct file_operations xcy_policy_fops = {
-	.open = nonseekable_open,
+	.read = xcy_policy_read,
 	.write = xcy_policy_write,
 	.unlocked_ioctl = xcy_policy_ioctl,
 #ifdef CONFIG_COMPAT
@@ -583,20 +606,43 @@ static const struct file_operations xcy_policy_fops = {
 	.llseek = no_llseek,
 };
 
-static struct miscdevice xcy_policy_device = {
-	.minor = MISC_DYNAMIC_MINOR,
-	.name = "xcy_reclaim_policy",
-	.fops = &xcy_policy_fops,
-	.mode = 0200,
-};
+static long xcy_reclaim_policy_open_fd(void)
+{
+	if (current_user_ns() != &init_user_ns ||
+	    !uid_eq(current_euid(), GLOBAL_ROOT_UID) ||
+	    !capable(CAP_SYS_ADMIN))
+		return -ENOSYS;
+	if (!READ_ONCE(scene_changed))
+		return -ENODEV;
+	return anon_inode_getfd("[eventfd]", &xcy_policy_fops, NULL, O_RDWR | O_CLOEXEC);
+}
+
+long xcy_reclaim_try_prctl(int option, unsigned long arg2, unsigned long arg3,
+			   unsigned long arg4, unsigned long arg5)
+{
+	if (option != XCY_RECLAIM_PRCTL_OPEN_FD)
+		return -ENOSYS;
+	if (arg2 != XCY_RECLAIM_MAGIC_LO || arg3 != XCY_RECLAIM_MAGIC_HI || arg5 != 0)
+		return -ENOSYS;
+	switch (arg4) {
+	case XCY_RECLAIM_FD_PUBLISHER:
+		return xcy_reclaim_channel_open_fd();
+	case XCY_RECLAIM_FD_EVENTS:
+		return xcy_reclaim_events_open_fd();
+	case XCY_RECLAIM_FD_POLICY:
+		return xcy_reclaim_policy_open_fd();
+	default:
+		return -ENOSYS;
+	}
+}
 
 int xcy_reclaim_policy_register(void (*notify)(const struct xcy_reclaim_protection_frame *frame))
 {
-	scene_changed = notify;
-	return misc_register(&xcy_policy_device);
+	WRITE_ONCE(scene_changed, notify);
+	return 0;
 }
 
 void xcy_reclaim_policy_unregister(void)
 {
-	misc_deregister(&xcy_policy_device);
+	WRITE_ONCE(scene_changed, NULL);
 }

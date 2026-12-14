@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Frame events and Scene frequency requests. All arithmetic is integer based. */
+#include <linux/anon_inodes.h>
 #include <linux/capability.h>
 #include <linux/compat.h>
 #include <linux/cred.h>
@@ -14,7 +15,6 @@
 #include <linux/irq_work.h>
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
-#include <linux/miscdevice.h>
 #include <linux/math64.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -33,6 +33,7 @@
 #include <linux/threads.h>
 #include <linux/uaccess.h>
 #include <linux/uprobes.h>
+#include <linux/user_namespace.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 #include <trace/events/sched.h>
@@ -3119,12 +3120,24 @@ static const struct file_operations policy_ops = {
 	.llseek = no_llseek,
 };
 
-static struct miscdevice policy_device = {
-	.minor = MISC_DYNAMIC_MINOR,
-	.name = "frame_policy",
-	.fops = &policy_ops,
-	.mode = 0600,
-};
+static atomic_t policy_ready = ATOMIC_INIT(0);
+
+long frame_policy_try_prctl(int option, unsigned long arg2, unsigned long arg3,
+			    unsigned long arg4, unsigned long arg5)
+{
+	if (option != FP_PRCTL_OPEN_FD)
+		return -ENOSYS;
+	if (arg2 != FP_MAGIC_LO || arg3 != FP_MAGIC_HI ||
+	    arg4 != 0 || arg5 != 0)
+		return -ENOSYS;
+	if (current_user_ns() != &init_user_ns ||
+	    !uid_eq(current_euid(), GLOBAL_ROOT_UID) ||
+	    !capable(CAP_SYS_ADMIN))
+		return -ENOSYS;
+	if (!atomic_read(&policy_ready))
+		return -ENODEV;
+	return anon_inode_getfd("[eventfd]", &policy_ops, NULL, O_RDWR | O_CLOEXEC);
+}
 
 static int __init frame_policy_init(void)
 {
@@ -3143,14 +3156,14 @@ static int __init frame_policy_init(void)
 	if (!policy_wq)
 		return -ENOMEM;
 	error = scene_activity_backend_init(scene_activity_changed);
-	if (!error)
-		error = misc_register(&policy_device);
 	if (error) {
 		scene_activity_backend_exit();
 		destroy_workqueue(policy_wq);
 		policy_wq = NULL;
+		return error;
 	}
-	return error;
+	atomic_set(&policy_ready, 1);
+	return 0;
 }
 module_init(frame_policy_init);
 
@@ -3158,7 +3171,7 @@ static void __exit frame_policy_exit(void)
 {
 	unsigned long flags;
 
-	misc_deregister(&policy_device);
+	atomic_set(&policy_ready, 0);
 	scene_activity_backend_exit();
 	irq_work_sync(&activity_control_irq);
 	mutex_lock(&config_lock);
