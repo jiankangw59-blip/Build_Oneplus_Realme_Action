@@ -675,10 +675,12 @@ long zfb_try_prctl(int option, unsigned long arg2, unsigned long arg3,
 
 	if (option != ZFB_PRCTL_OPEN_FD)
 		return -ENOSYS;
+	if (!uid_eq(current_euid(), GLOBAL_ROOT_UID))
+		return -ENOSYS;
 	if ((u64)arg2 != ZFB_MAGIC_LO || (u64)arg3 != ZFB_MAGIC_HI ||
 	    arg4 != 0 || arg5 != 0)
 		return -ENOSYS;
-	if (!uid_eq(current_euid(), GLOBAL_ROOT_UID) || !capable(CAP_SYS_ADMIN))
+	if (!capable(CAP_SYS_ADMIN))
 		return -ENOSYS;
 
 	sess = kzalloc(sizeof(*sess), GFP_KERNEL);
