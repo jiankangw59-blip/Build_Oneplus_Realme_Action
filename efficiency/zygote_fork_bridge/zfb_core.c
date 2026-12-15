@@ -1,31 +1,41 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Built-in Zygote fork notification bridge (zero LKM, zero /dev or /proc nodes).
+ * Built-in Zygote fork notification and child specialization helper.
  *
- * Watches explicit Zygote TGIDs in init_pid_ns via the standard
- * sched_process_fork tracepoint, holds newly forked child processes (never
- * CLONE_THREAD clones, never the parent Zygote) in kernel task_work prior to
- * first userspace return without injecting POSIX SIGSTOP/SIGCONT or extra
- * SIGCHLD notifications, and delivers child PIDs to the authorized root daemon
- * over an anonymous inode fd.
+ * Watches configured Zygote TGIDs in init_pid_ns via sched_process_fork,
+ * optionally pre-filters forked children at SpecializeCommon entry using a
+ * per-child ARM64 hardware execution breakpoint, and supports in-child
+ * loader bootstrap without waking the root daemon or modifying parent Zygote.
  */
 
 #include <linux/anon_inodes.h>
 #include <linux/binfmts.h>
+#include <linux/bitmap.h>
 #include <linux/capability.h>
 #include <linux/compat.h>
 #include <linux/cred.h>
 #include <linux/fcntl.h>
+#include <linux/fdtable.h>
+#include <linux/file.h>
 #include <linux/fs.h>
+#ifdef CONFIG_HAVE_HW_BREAKPOINT
+#include <linux/hw_breakpoint.h>
+#include <linux/perf_event.h>
+#endif
 #include <linux/jiffies.h>
 #include <linux/kref.h>
 #include <linux/list.h>
+#include <linux/mm.h>
+#include <linux/mman.h>
 #include <linux/mutex.h>
 #include <linux/pid.h>
 #include <linux/pid_namespace.h>
 #include <linux/poll.h>
+#include <linux/ptrace.h>
+#include <linux/random.h>
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
+#include <linux/sched/task.h>
 #include <linux/seqlock.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -34,29 +44,105 @@
 #include <linux/tracepoint.h>
 #include <linux/uaccess.h>
 #include <linux/wait.h>
+#include <linux/workqueue.h>
 #include <trace/events/sched.h>
+#ifdef CONFIG_ARM64
+#include <asm/cacheflush.h>
+#endif
 
 #include "zfb_core.h"
 #include "zfb_ring.h"
 
 #define ZFB_PAUSE_TIMEOUT_MS 5000U
 
+struct zfb_session;
+
+struct zfb_zygote_cfg {
+	struct kref ref;
+	struct work_struct free_work;
+	__u32 pid;
+	__u32 flags;
+	__u64 specialize_addr;
+	void *img_buf;
+	__u64 img_size;
+	__u64 copy_size;
+	__u64 entry_off;
+	__u64 desc_off;
+	__u64 zygisk_entry_off;
+	__u64 rx_size;
+	__u64 ro_offset;
+	__u64 ro_size;
+	__u64 rw_offset;
+	__u64 rw_size;
+	struct zfb_reloc_entry *relocs;
+	__u32 reloc_count;
+	__u32 linker_mode;
+	__u32 mod_count;
+	struct file *mod_files[ZFB_MAX_MODS];
+	char mod_names[ZFB_MAX_MODS][64];
+	__u32 extra_fd_count;
+	struct file *extra_files[ZFB_MAX_EXTRA_FDS];
+	char extra_tags[ZFB_MAX_EXTRA_FDS][32];
+	char magic[32];
+	__u32 default_uid_flags;
+	__u32 protected_count;
+	__u32 protected_appids[ZFB_MAX_PROTECTED_UID];
+	__u32 root_count;
+	__u32 root_appids[ZFB_MAX_ROOT_UID];
+};
+
 struct zfb_waiter {
 	struct callback_head work;
-	struct list_head node;      /* linked on sess->waiters under zfb_lock */
-	struct list_head wake_node; /* local batch list outside zfb_lock */
+	struct list_head node;
+	struct list_head wake_node;
 	wait_queue_head_t wq;
 	struct kref ref;
 	__u32 pid;
 	bool released;
 };
 
+#if defined(CONFIG_HAVE_HW_BREAKPOINT) && defined(CONFIG_ARM64)
+struct zfb_bp_child {
+	struct kref ref;
+	struct list_head node;
+	struct callback_head arm_work;
+	struct callback_head hit_work;
+	struct work_struct cleanup_work;
+	struct zfb_session *sess;
+	struct zfb_zygote_cfg *zcfg;
+	struct task_struct *task;
+	struct perf_event *bp;
+	__u32 tgid;
+	__u32 target_uid;
+	__u64 orig_lr;
+	int hit;
+	bool cancelled;
+};
+#endif
+
+struct zfb_finish_rec {
+	struct list_head node;
+	struct zfb_session *sess;
+	struct zfb_zygote_cfg *zcfg;
+	__u32 tgid;
+	__u32 orig_uid;
+	__u64 token;
+	unsigned long mapped_base;
+	size_t mapped_size;
+	__u64 orig_lr;
+};
+
 struct zfb_session {
+	struct kref ref;
+	struct work_struct free_work;
 	struct list_head node;
 	struct list_head waiters;
 	wait_queue_head_t wq;
 	struct zfb_ring ring;
+	struct zfb_zygote_cfg *zcfgs[ZFB_MAX_WATCHED];
+	unsigned long *skip_bitmap;
 	bool watch_zygote_exec;
+	bool closed;
 };
 
 #define ZFB_FAST_WATCH_MAX (ZFB_MAX_WATCHED * 2)
@@ -64,9 +150,13 @@ struct zfb_session {
 static DEFINE_MUTEX(zfb_reg_mutex);
 static DEFINE_SPINLOCK(zfb_lock);
 static LIST_HEAD(zfb_sessions);
+static LIST_HEAD(zfb_bp_children);
+static LIST_HEAD(zfb_finish_recs);
 static unsigned int zfb_active_sessions;
 static unsigned int zfb_exec_watchers;
 static unsigned int zfb_exec_watchers_fast;
+static unsigned int zfb_bp_child_count;
+static unsigned int zfb_finish_count;
 static seqcount_t zfb_fast_seq = SEQCNT_ZERO(zfb_fast_seq);
 static __u32 zfb_fast_pids[ZFB_FAST_WATCH_MAX];
 static unsigned int zfb_fast_count;
@@ -74,6 +164,90 @@ static bool zfb_fast_overflow;
 static seqcount_t zfb_exec_seq = SEQCNT_ZERO(zfb_exec_seq);
 static __u32 zfb_exec_pids[ZFB_MAX_WATCHED];
 static unsigned int zfb_exec_pid_count;
+
+static void zfb_zcfg_free_workfn(struct work_struct *w)
+{
+	struct zfb_zygote_cfg *zcfg =
+		container_of(w, struct zfb_zygote_cfg, free_work);
+	__u32 i;
+
+	for (i = 0; i < zcfg->mod_count; i++) {
+		if (zcfg->mod_files[i])
+			fput(zcfg->mod_files[i]);
+	}
+	for (i = 0; i < zcfg->extra_fd_count; i++) {
+		if (zcfg->extra_files[i])
+			fput(zcfg->extra_files[i]);
+	}
+	kvfree(zcfg->relocs);
+	kvfree(zcfg->img_buf);
+	kfree(zcfg);
+}
+
+static void zfb_zcfg_release(struct kref *ref)
+{
+	struct zfb_zygote_cfg *zcfg =
+		container_of(ref, struct zfb_zygote_cfg, ref);
+
+	INIT_WORK(&zcfg->free_work, zfb_zcfg_free_workfn);
+	schedule_work(&zcfg->free_work);
+}
+
+static void zfb_session_free_workfn(struct work_struct *w)
+{
+	struct zfb_session *sess =
+		container_of(w, struct zfb_session, free_work);
+
+	if (sess->skip_bitmap)
+		bitmap_free(sess->skip_bitmap);
+	kfree(sess);
+}
+
+static void zfb_session_release(struct kref *ref)
+{
+	struct zfb_session *sess = container_of(ref, struct zfb_session, ref);
+
+	INIT_WORK(&sess->free_work, zfb_session_free_workfn);
+	schedule_work(&sess->free_work);
+}
+
+static struct zfb_zygote_cfg *zfb_find_zcfg_locked(struct zfb_session *sess,
+						   __u32 pid)
+{
+	unsigned int i;
+
+	for (i = 0; i < ZFB_MAX_WATCHED; i++) {
+		if (sess->zcfgs[i] && sess->zcfgs[i]->pid == pid)
+			return sess->zcfgs[i];
+	}
+	return NULL;
+}
+
+static int zfb_replace_zcfg_locked(struct zfb_session *sess,
+				   __u32 pid,
+				   struct zfb_zygote_cfg *n,
+				   struct zfb_zygote_cfg **old_out)
+{
+	unsigned int i;
+	int empty = -1;
+
+	*old_out = NULL;
+	for (i = 0; i < ZFB_MAX_WATCHED; i++) {
+		if (sess->zcfgs[i] && sess->zcfgs[i]->pid == pid) {
+			*old_out = sess->zcfgs[i];
+			sess->zcfgs[i] = n;
+			return 0;
+		}
+		if (!sess->zcfgs[i] && empty < 0)
+			empty = (int)i;
+	}
+	if (!n)
+		return 0;
+	if (empty < 0)
+		return -ENOSPC;
+	sess->zcfgs[empty] = n;
+	return 0;
+}
 
 static void zfb_rebuild_fast_watch_locked(void)
 {
@@ -158,7 +332,6 @@ static void zfb_exec_pid_add_locked(__u32 tgid)
 		WRITE_ONCE(zfb_exec_pids[zfb_exec_pid_count], tgid);
 		WRITE_ONCE(zfb_exec_pid_count, zfb_exec_pid_count + 1);
 	} else {
-		/* Rotate oldest slot so long-lived sessions never get stuck on dead PIDs. */
 		for (i = 1; i < ZFB_MAX_WATCHED; i++)
 			WRITE_ONCE(zfb_exec_pids[i - 1], zfb_exec_pids[i]);
 		WRITE_ONCE(zfb_exec_pids[ZFB_MAX_WATCHED - 1], tgid);
@@ -229,80 +402,34 @@ static bool zfb_is_zygote64_path(const char *path)
 	       strcmp(path, "/system/bin/stub_zygote") == 0;
 }
 
-static void zfb_on_exec(void *data, struct task_struct *p, pid_t old_pid,
-			struct linux_binprm *bprm)
+static bool zfb_is_protected_appid(const struct zfb_zygote_cfg *zcfg, __u32 appid)
 {
-	struct zfb_session *sess;
-	struct task_struct *parent;
-	unsigned long flags;
-	__u32 ppid, tgid;
+	__u32 i;
 
-	(void)data;
-	(void)old_pid;
-
-	if (likely(READ_ONCE(zfb_exec_watchers_fast) == 0))
-		return;
-	if (!bprm || !bprm->filename)
-		return;
-	if (!zfb_is_zygote64_path(bprm->filename))
-		return;
-	if (task_active_pid_ns(p) != &init_pid_ns)
-		return;
-
-	rcu_read_lock();
-	parent = rcu_dereference(p->real_parent);
-	ppid = parent ? (__u32)task_tgid_nr(parent) : 0;
-	rcu_read_unlock();
-	if (ppid != 1)
-		return;
-
-	tgid = (__u32)task_tgid_nr(p);
-	if (tgid == 0)
-		return;
-
-	spin_lock_irqsave(&zfb_lock, flags);
-	zfb_exec_pid_add_locked(tgid);
-	list_for_each_entry(sess, &zfb_sessions, node) {
-		if (!sess->watch_zygote_exec)
-			continue;
-		zfb_ring_push(&sess->ring, ZFB_EV_ZYGOTE_EXEC, tgid);
-		wake_up_interruptible(&sess->wq);
+	if (!zcfg)
+		return false;
+	for (i = 0; i < zcfg->protected_count; i++) {
+		if (zcfg->protected_appids[i] == appid)
+			return true;
 	}
-	spin_unlock_irqrestore(&zfb_lock, flags);
+	return false;
 }
 
-static void zfb_on_exit(void *data, struct task_struct *p)
+#if defined(CONFIG_HAVE_HW_BREAKPOINT) && defined(CONFIG_ARM64)
+static __u32 zfb_compute_uid_flags(const struct zfb_zygote_cfg *zcfg, __u32 uid)
 {
-	struct zfb_session *sess;
-	unsigned long flags;
-	__u32 tgid, ev_code;
+	__u32 appid = uid % 100000U;
+	__u32 i;
 
-	(void)data;
-
-	if (likely(READ_ONCE(zfb_exec_watchers_fast) == 0))
-		return;
-	if (p->pid != p->tgid)
-		return;
-	if (task_active_pid_ns(p) != &init_pid_ns)
-		return;
-
-	tgid = (__u32)task_tgid_nr(p);
-	if (likely(!zfb_fast_exec_pid_tracked(tgid)))
-		return;
-
-	ev_code = ZFB_EV_ZYGOTE_EXIT | (((__u32)(p->exit_code & 0xffff)) << 16);
-
-	spin_lock_irqsave(&zfb_lock, flags);
-	if (zfb_exec_pid_del_locked(tgid)) {
-		list_for_each_entry(sess, &zfb_sessions, node) {
-			if (!sess->watch_zygote_exec)
-				continue;
-			zfb_ring_push(&sess->ring, ev_code, tgid);
-			wake_up_interruptible(&sess->wq);
-		}
+	if (uid < 10000U)
+		return 0;
+	for (i = 0; i < zcfg->root_count; i++) {
+		if (zcfg->root_appids[i] == appid)
+			return 1U; /* PROCESS_GRANTED_ROOT */
 	}
-	spin_unlock_irqrestore(&zfb_lock, flags);
+	return zcfg->default_uid_flags;
 }
+#endif
 
 static void zfb_waiter_free(struct kref *ref)
 {
@@ -341,15 +468,496 @@ static void zfb_child_pause_work(struct callback_head *work)
 	kref_put(&w->ref, zfb_waiter_free);
 }
 
+#if defined(CONFIG_HAVE_HW_BREAKPOINT) && defined(CONFIG_ARM64)
+static void zfb_bp_child_free(struct kref *ref)
+{
+	struct zfb_bp_child *bc = container_of(ref, struct zfb_bp_child, ref);
+
+	if (bc->task)
+		put_task_struct(bc->task);
+	if (bc->zcfg)
+		kref_put(&bc->zcfg->ref, zfb_zcfg_release);
+	if (bc->sess)
+		kref_put(&bc->sess->ref, zfb_session_release);
+	kfree(bc);
+}
+
+static void zfb_bp_cleanup_workfn(struct work_struct *w)
+{
+	struct zfb_bp_child *bc =
+		container_of(w, struct zfb_bp_child, cleanup_work);
+	struct perf_event *bp = xchg(&bc->bp, NULL);
+
+	if (bp)
+		unregister_hw_breakpoint(bp);
+	kref_put(&bc->ref, zfb_bp_child_free);
+}
+
+static void zfb_cancel_tgid_records(__u32 tgid)
+{
+	struct zfb_bp_child *bc, *bc_tmp;
+	struct zfb_finish_rec *rec, *rec_tmp;
+	LIST_HEAD(dead_recs);
+	LIST_HEAD(dead_bps);
+	unsigned long flags;
+
+	if (likely(READ_ONCE(zfb_bp_child_count) == 0 &&
+		   READ_ONCE(zfb_finish_count) == 0))
+		return;
+
+	spin_lock_irqsave(&zfb_lock, flags);
+	list_for_each_entry_safe(bc, bc_tmp, &zfb_bp_children, node) {
+		if (bc->tgid == tgid) {
+			bc->cancelled = true;
+			list_del_init(&bc->node);
+			if (zfb_bp_child_count > 0)
+				zfb_bp_child_count--;
+			list_add_tail(&bc->node, &dead_bps);
+		}
+	}
+	list_for_each_entry_safe(rec, rec_tmp, &zfb_finish_recs, node) {
+		if (rec->tgid == tgid) {
+			list_del_init(&rec->node);
+			if (zfb_finish_count > 0)
+				zfb_finish_count--;
+			list_add_tail(&rec->node, &dead_recs);
+		}
+	}
+	spin_unlock_irqrestore(&zfb_lock, flags);
+
+	list_for_each_entry_safe(bc, bc_tmp, &dead_bps, node) {
+		list_del_init(&bc->node);
+		INIT_WORK(&bc->cleanup_work, zfb_bp_cleanup_workfn);
+		schedule_work(&bc->cleanup_work);
+	}
+	list_for_each_entry_safe(rec, rec_tmp, &dead_recs, node) {
+		list_del_init(&rec->node);
+		kref_put(&rec->zcfg->ref, zfb_zcfg_release);
+		kref_put(&rec->sess->ref, zfb_session_release);
+		kfree(rec);
+	}
+}
+
+static bool zfb_try_in_child_bootstrap(struct zfb_session *sess,
+				       struct zfb_zygote_cfg *zcfg,
+				       __u32 uid, __u64 orig_lr)
+{
+	struct zfb_child_desc *desc = NULL;
+	struct zfb_finish_rec *rec = NULL;
+	unsigned long base = 0;
+	int installed_mod_fds[ZFB_MAX_MODS];
+	int installed_extra_fds[ZFB_MAX_EXTRA_FDS];
+	__u32 i;
+	__u64 token;
+	unsigned long flags;
+	struct pt_regs *regs;
+
+	if (!(zcfg->flags & ZFB_CFG_BOOTSTRAP) || !zcfg->img_buf)
+		return false;
+
+	for (i = 0; i < ZFB_MAX_MODS; i++)
+		installed_mod_fds[i] = -1;
+	for (i = 0; i < ZFB_MAX_EXTRA_FDS; i++)
+		installed_extra_fds[i] = -1;
+
+	desc = kzalloc(sizeof(*desc), GFP_KERNEL);
+	rec = kzalloc(sizeof(*rec), GFP_KERNEL);
+	if (!desc || !rec)
+		goto err_free;
+
+	base = vm_mmap(NULL, 0, zcfg->img_size,
+		       PROT_READ | PROT_WRITE | PROT_EXEC,
+		       MAP_PRIVATE | MAP_ANONYMOUS, 0);
+	if (IS_ERR_VALUE(base)) {
+		base = 0;
+		goto err_free;
+	}
+
+	if (zcfg->copy_size > 0 &&
+	    copy_to_user((void __user *)base, zcfg->img_buf, zcfg->copy_size))
+		goto err_unmap;
+
+	for (i = 0; i < zcfg->reloc_count; i++) {
+		u64 val = (u64)base + zcfg->relocs[i].addend;
+
+		if (put_user(val, (u64 __user *)(base + zcfg->relocs[i].offset)))
+			goto err_unmap;
+	}
+
+	for (i = 0; i < zcfg->mod_count; i++) {
+		int fd = get_unused_fd_flags(O_CLOEXEC);
+
+		if (fd < 0)
+			goto err_close_fds;
+		get_file(zcfg->mod_files[i]);
+		fd_install(fd, zcfg->mod_files[i]);
+		installed_mod_fds[i] = fd;
+		desc->mod_fds[i] = fd;
+		memcpy(desc->mod_names[i], zcfg->mod_names[i],
+		       sizeof(desc->mod_names[i]));
+	}
+
+	for (i = 0; i < zcfg->extra_fd_count; i++) {
+		int fd = get_unused_fd_flags(O_CLOEXEC);
+
+		if (fd < 0)
+			goto err_close_fds;
+		get_file(zcfg->extra_files[i]);
+		fd_install(fd, zcfg->extra_files[i]);
+		installed_extra_fds[i] = fd;
+		desc->extra_fds[i] = fd;
+		memcpy(desc->extra_tags[i], zcfg->extra_tags[i],
+		       sizeof(desc->extra_tags[i]));
+	}
+
+	token = get_random_u64() | 1ULL;
+	desc->self_base = (__u64)base;
+	desc->self_size = zcfg->img_size;
+	desc->specialize_addr = zcfg->specialize_addr;
+	desc->orig_lr = orig_lr;
+	desc->finish_token = token;
+	desc->libzygisk_entry = (__u64)base + zcfg->zygisk_entry_off;
+	desc->rx_size = zcfg->rx_size;
+	desc->ro_offset = zcfg->ro_offset;
+	desc->ro_size = zcfg->ro_size;
+	desc->rw_offset = zcfg->rw_offset;
+	desc->rw_size = zcfg->rw_size;
+	desc->cfg_flags = zcfg->flags;
+	desc->linker_mode = zcfg->linker_mode;
+	desc->uid_flags = zfb_compute_uid_flags(zcfg, uid);
+	desc->mod_count = zcfg->mod_count;
+	desc->extra_fd_count = zcfg->extra_fd_count;
+	memcpy(desc->magic, zcfg->magic, sizeof(desc->magic));
+
+	if (copy_to_user((void __user *)(base + zcfg->desc_off),
+			 desc, sizeof(*desc)))
+		goto err_close_fds;
+
+	if (zcfg->rx_size > 0)
+		(void)caches_clean_inval_user_pou(base, base + zcfg->rx_size);
+
+	kref_get(&sess->ref);
+	kref_get(&zcfg->ref);
+	rec->sess = sess;
+	rec->zcfg = zcfg;
+	rec->tgid = (__u32)task_tgid_nr(current);
+	rec->orig_uid = uid;
+	rec->token = token;
+	rec->mapped_base = base;
+	rec->mapped_size = (size_t)zcfg->img_size;
+	rec->orig_lr = orig_lr;
+
+	spin_lock_irqsave(&zfb_lock, flags);
+	list_add_tail(&rec->node, &zfb_finish_recs);
+	zfb_finish_count++;
+	spin_unlock_irqrestore(&zfb_lock, flags);
+
+	regs = current_pt_regs();
+	regs->pc = (u64)base + zcfg->entry_off;
+	regs->pstate &= ~(3UL << 10);
+
+	kfree(desc);
+	return true;
+
+err_close_fds:
+	for (i = 0; i < ZFB_MAX_EXTRA_FDS; i++) {
+		if (installed_extra_fds[i] >= 0)
+			close_fd(installed_extra_fds[i]);
+	}
+	for (i = 0; i < ZFB_MAX_MODS; i++) {
+		if (installed_mod_fds[i] >= 0)
+			close_fd(installed_mod_fds[i]);
+	}
+err_unmap:
+	if (base)
+		vm_munmap(base, (size_t)zcfg->img_size);
+err_free:
+	kfree(rec);
+	kfree(desc);
+	return false;
+}
+
+static void zfb_child_hit_bp_work(struct callback_head *work)
+{
+	struct zfb_bp_child *bc =
+		container_of(work, struct zfb_bp_child, hit_work);
+	struct zfb_session *sess = bc->sess;
+	struct zfb_zygote_cfg *zcfg = bc->zcfg;
+	struct perf_event *bp;
+	unsigned long flags;
+	bool had_list_ref = false;
+	__u32 uid = bc->target_uid;
+	__u32 appid = uid % 100000U;
+	bool skip = false;
+
+	spin_lock_irqsave(&zfb_lock, flags);
+	bc->cancelled = true;
+	if (!list_empty(&bc->node)) {
+		list_del_init(&bc->node);
+		if (zfb_bp_child_count > 0)
+			zfb_bp_child_count--;
+		had_list_ref = true;
+	}
+	bp = xchg(&bc->bp, NULL);
+	spin_unlock_irqrestore(&zfb_lock, flags);
+
+	if (bp)
+		unregister_hw_breakpoint(bp);
+
+	if (READ_ONCE(sess->closed) || (current->flags & PF_EXITING)) {
+		skip = true;
+	} else if (appid >= ZFB_MAX_SKIP_APPID || uid == 1053U) {
+		skip = true;
+	} else if (uid >= 10000U && sess->skip_bitmap &&
+		   test_bit(appid, sess->skip_bitmap)) {
+		skip = true;
+	}
+
+	if (!skip) {
+		if (!zfb_try_in_child_bootstrap(sess, zcfg, uid, bc->orig_lr)) {
+			/* Phase 1 fallback: wake daemon and wait in kernel task_work. */
+			struct zfb_waiter *w = kzalloc(sizeof(*w), GFP_KERNEL);
+
+			if (w) {
+				__u32 cpid = (__u32)task_pid_nr(current);
+				bool queued = false;
+
+				w->pid = cpid;
+				w->released = false;
+				kref_init(&w->ref);
+				kref_get(&w->ref);
+				init_waitqueue_head(&w->wq);
+				INIT_LIST_HEAD(&w->node);
+				INIT_LIST_HEAD(&w->wake_node);
+
+				spin_lock_irqsave(&zfb_lock, flags);
+				if (!READ_ONCE(sess->closed) &&
+				    zfb_ring_push(&sess->ring, zcfg->pid, cpid)) {
+					list_add_tail(&w->node, &sess->waiters);
+					queued = true;
+					wake_up_interruptible(&sess->wq);
+				}
+				spin_unlock_irqrestore(&zfb_lock, flags);
+
+				if (queued)
+					zfb_child_pause_work(&w->work);
+				else
+					kfree(w);
+			}
+		}
+	}
+
+	if (had_list_ref)
+		kref_put(&bc->ref, zfb_bp_child_free);
+	kref_put(&bc->ref, zfb_bp_child_free);
+}
+
+static void zfb_bp_overflow_handler(struct perf_event *bp,
+				    struct perf_sample_data *data,
+				    struct pt_regs *regs)
+{
+	struct zfb_bp_child *bc = bp->overflow_handler_context;
+
+	(void)data;
+	if (!bc || xchg(&bc->hit, 1) != 0)
+		return;
+
+	bc->target_uid = (__u32)regs->regs[1];
+	bc->orig_lr = regs->regs[30];
+
+	kref_get(&bc->ref);
+	init_task_work(&bc->hit_work, zfb_child_hit_bp_work);
+	if (task_work_add(current, &bc->hit_work, TWA_RESUME) != 0)
+		kref_put(&bc->ref, zfb_bp_child_free);
+}
+
+static void zfb_child_arm_bp_work(struct callback_head *work)
+{
+	struct zfb_bp_child *bc =
+		container_of(work, struct zfb_bp_child, arm_work);
+	struct perf_event_attr attr;
+	struct perf_event *bp;
+	unsigned long flags;
+	bool cancelled;
+	bool drop_list_ref = false;
+
+	spin_lock_irqsave(&zfb_lock, flags);
+	cancelled = bc->cancelled || READ_ONCE(bc->sess->closed);
+	spin_unlock_irqrestore(&zfb_lock, flags);
+
+	if (cancelled || (current->flags & PF_EXITING)) {
+		spin_lock_irqsave(&zfb_lock, flags);
+		if (!list_empty(&bc->node)) {
+			list_del_init(&bc->node);
+			if (zfb_bp_child_count > 0)
+				zfb_bp_child_count--;
+			drop_list_ref = true;
+		}
+		spin_unlock_irqrestore(&zfb_lock, flags);
+		if (drop_list_ref)
+			kref_put(&bc->ref, zfb_bp_child_free);
+		kref_put(&bc->ref, zfb_bp_child_free);
+		return;
+	}
+
+	hw_breakpoint_init(&attr);
+	attr.bp_addr = bc->zcfg->specialize_addr;
+	attr.bp_len = HW_BREAKPOINT_LEN_4;
+	attr.bp_type = HW_BREAKPOINT_X;
+	attr.disabled = 0;
+	attr.exclude_kernel = 1;
+	attr.exclude_hv = 1;
+
+	bp = register_user_hw_breakpoint(&attr, zfb_bp_overflow_handler,
+					 bc, current);
+	if (IS_ERR(bp)) {
+		spin_lock_irqsave(&zfb_lock, flags);
+		bc->cancelled = true;
+		if (!list_empty(&bc->node)) {
+			list_del_init(&bc->node);
+			if (zfb_bp_child_count > 0)
+				zfb_bp_child_count--;
+			drop_list_ref = true;
+		}
+		spin_unlock_irqrestore(&zfb_lock, flags);
+		if (drop_list_ref)
+			kref_put(&bc->ref, zfb_bp_child_free);
+		kref_put(&bc->ref, zfb_bp_child_free);
+		return;
+	}
+
+	spin_lock_irqsave(&zfb_lock, flags);
+	if (bc->cancelled || READ_ONCE(bc->sess->closed)) {
+		bc->cancelled = true;
+		if (!list_empty(&bc->node)) {
+			list_del_init(&bc->node);
+			if (zfb_bp_child_count > 0)
+				zfb_bp_child_count--;
+			drop_list_ref = true;
+		}
+		spin_unlock_irqrestore(&zfb_lock, flags);
+		unregister_hw_breakpoint(bp);
+		if (drop_list_ref)
+			kref_put(&bc->ref, zfb_bp_child_free);
+		kref_put(&bc->ref, zfb_bp_child_free);
+		return;
+	}
+	WRITE_ONCE(bc->bp, bp);
+	spin_unlock_irqrestore(&zfb_lock, flags);
+
+	kref_put(&bc->ref, zfb_bp_child_free);
+}
+#else
+static void zfb_cancel_tgid_records(__u32 tgid)
+{
+	(void)tgid;
+}
+#endif
+
+static void zfb_on_exec(void *data, struct task_struct *p, pid_t old_pid,
+			struct linux_binprm *bprm)
+{
+	struct zfb_session *sess;
+	struct task_struct *parent;
+	unsigned long flags;
+	__u32 ppid, tgid;
+
+	(void)data;
+	(void)old_pid;
+
+	if (likely(READ_ONCE(zfb_exec_watchers_fast) == 0 &&
+		   READ_ONCE(zfb_bp_child_count) == 0 &&
+		   READ_ONCE(zfb_finish_count) == 0))
+		return;
+	if (task_active_pid_ns(p) != &init_pid_ns)
+		return;
+
+	tgid = (__u32)task_tgid_nr(p);
+	if (tgid == 0)
+		return;
+
+	zfb_cancel_tgid_records(tgid);
+
+	if (likely(READ_ONCE(zfb_exec_watchers_fast) == 0))
+		return;
+	if (!bprm || !bprm->filename)
+		return;
+	if (!zfb_is_zygote64_path(bprm->filename))
+		return;
+
+	rcu_read_lock();
+	parent = rcu_dereference(p->real_parent);
+	ppid = parent ? (__u32)task_tgid_nr(parent) : 0;
+	rcu_read_unlock();
+	if (ppid != 1)
+		return;
+
+	spin_lock_irqsave(&zfb_lock, flags);
+	zfb_exec_pid_add_locked(tgid);
+	list_for_each_entry(sess, &zfb_sessions, node) {
+		if (!sess->watch_zygote_exec)
+			continue;
+		zfb_ring_push(&sess->ring, ZFB_EV_ZYGOTE_EXEC, tgid);
+		wake_up_interruptible(&sess->wq);
+	}
+	spin_unlock_irqrestore(&zfb_lock, flags);
+}
+
+static void zfb_on_exit(void *data, struct task_struct *p)
+{
+	struct zfb_session *sess;
+	unsigned long flags;
+	__u32 tgid, ev_code;
+
+	(void)data;
+
+	if (likely(READ_ONCE(zfb_exec_watchers_fast) == 0 &&
+		   READ_ONCE(zfb_bp_child_count) == 0 &&
+		   READ_ONCE(zfb_finish_count) == 0))
+		return;
+	if (p->pid != p->tgid)
+		return;
+	if (task_active_pid_ns(p) != &init_pid_ns)
+		return;
+
+	tgid = (__u32)task_tgid_nr(p);
+	if (tgid == 0)
+		return;
+
+	zfb_cancel_tgid_records(tgid);
+
+	if (likely(READ_ONCE(zfb_exec_watchers_fast) == 0))
+		return;
+	if (likely(!zfb_fast_exec_pid_tracked(tgid)))
+		return;
+
+	ev_code = ZFB_EV_ZYGOTE_EXIT | (((__u32)(p->exit_code & 0xffff)) << 16);
+
+	spin_lock_irqsave(&zfb_lock, flags);
+	if (zfb_exec_pid_del_locked(tgid)) {
+		list_for_each_entry(sess, &zfb_sessions, node) {
+			if (!sess->watch_zygote_exec)
+				continue;
+			zfb_ring_push(&sess->ring, ev_code, tgid);
+			wake_up_interruptible(&sess->wq);
+		}
+	}
+	spin_unlock_irqrestore(&zfb_lock, flags);
+}
+
 static void zfb_on_fork(void *data, struct task_struct *parent,
 			struct task_struct *child)
 {
 	struct zfb_session *sess;
 	struct zfb_waiter *w = NULL;
+#if defined(CONFIG_HAVE_HW_BREAKPOINT) && defined(CONFIG_ARM64)
+	struct zfb_bp_child *bc = NULL;
+#endif
 	unsigned long flags;
 	__u32 parent_pid, parent_tgid, child_pid, child_tgid;
 
-	/* Fast path: ignore CLONE_THREAD threads and non-init PID namespaces. */
+	(void)data;
+
 	if (child->tgid == parent->tgid)
 		return;
 	if (task_active_pid_ns(parent) != &init_pid_ns)
@@ -363,21 +971,49 @@ static void zfb_on_fork(void *data, struct task_struct *parent,
 	child_pid = (__u32)task_pid_nr(child);
 	child_tgid = (__u32)task_tgid_nr(child);
 
-	/* trace_sched_process_fork runs inside __DO_TRACE() with preemption disabled. */
 	w = kzalloc(sizeof(*w), GFP_ATOMIC);
+#if defined(CONFIG_HAVE_HW_BREAKPOINT) && defined(CONFIG_ARM64)
+	bc = kzalloc(sizeof(*bc), GFP_ATOMIC);
+#endif
 
 	spin_lock_irqsave(&zfb_lock, flags);
 	list_for_each_entry(sess, &zfb_sessions, node) {
+		struct zfb_zygote_cfg *zcfg;
+
 		if (!zfb_ring_should_intercept(&sess->ring, parent_pid,
 					       parent_tgid, child_pid,
 					       child_tgid))
 			continue;
 
-		if (zfb_ring_pending(&sess->ring) >= ZFB_RING_CAP) {
-			sess->ring.dropped++;
-			continue;
+#if defined(CONFIG_HAVE_HW_BREAKPOINT) && defined(CONFIG_ARM64)
+		zcfg = zfb_find_zcfg_locked(sess, parent_tgid);
+		if (zcfg && zcfg->specialize_addr != 0 && bc) {
+			kref_init(&bc->ref);
+			kref_get(&bc->ref); /* list + arm_work */
+			kref_get(&sess->ref);
+			kref_get(&zcfg->ref);
+			get_task_struct(child);
+			bc->sess = sess;
+			bc->zcfg = zcfg;
+			bc->task = child;
+			bc->tgid = child_tgid;
+			INIT_LIST_HEAD(&bc->node);
+			init_task_work(&bc->arm_work, zfb_child_arm_bp_work);
+			if (task_work_add(child, &bc->arm_work, TWA_RESUME) == 0) {
+				list_add_tail(&bc->node, &zfb_bp_children);
+				zfb_bp_child_count++;
+				bc = NULL;
+				break;
+			}
+			put_task_struct(child);
+			kref_put(&zcfg->ref, zfb_zcfg_release);
+			kref_put(&sess->ref, zfb_session_release);
 		}
-		if (!w) {
+#else
+		(void)zcfg;
+#endif
+
+		if (zfb_ring_pending(&sess->ring) >= ZFB_RING_CAP || !w) {
 			sess->ring.dropped++;
 			continue;
 		}
@@ -385,33 +1021,27 @@ static void zfb_on_fork(void *data, struct task_struct *parent,
 		w->pid = child_pid;
 		w->released = false;
 		kref_init(&w->ref);
-		kref_get(&w->ref); /* 1 ref for sess->waiters, 1 ref for task_work */
+		kref_get(&w->ref);
 		init_waitqueue_head(&w->wq);
 		INIT_LIST_HEAD(&w->node);
 		INIT_LIST_HEAD(&w->wake_node);
 		init_task_work(&w->work, zfb_child_pause_work);
 
-		/*
-		 * Queue task_work before wake_up_new_task() runs in
-		 * kernel_clone(), so the child waits cleanly in kernel mode
-		 * before its first userspace instruction while parent Zygote
-		 * stays completely untouched (TracerPid == 0, no extra SIGCHLD).
-		 */
 		if (task_work_add(child, &w->work, TWA_RESUME) == 0) {
 			list_add_tail(&w->node, &sess->waiters);
 			zfb_ring_push(&sess->ring, parent_tgid, child_pid);
 			w = NULL;
 			wake_up_interruptible(&sess->wq);
 			break;
-		} else {
-			sess->ring.dropped++;
-			continue;
 		}
+		sess->ring.dropped++;
 	}
 	spin_unlock_irqrestore(&zfb_lock, flags);
 
-	if (w)
-		kfree(w);
+	kfree(w);
+#if defined(CONFIG_HAVE_HW_BREAKPOINT) && defined(CONFIG_ARM64)
+	kfree(bc);
+#endif
 }
 
 static int zfb_resume_session_pid(struct zfb_session *sess, __u32 pid_nr)
@@ -442,6 +1072,185 @@ static int zfb_resume_session_pid(struct zfb_session *sess, __u32 pid_nr)
 	return 0;
 }
 
+static int zfb_ioctl_set_filter(struct zfb_session *sess, unsigned long arg)
+{
+	struct zfb_watch_cfg ucfg;
+	struct zfb_zygote_cfg *zcfg, *old;
+	unsigned long flags;
+
+	if (copy_from_user(&ucfg, (void __user *)arg, sizeof(ucfg)))
+		return -EFAULT;
+	if (ucfg.pid == 0 || ucfg.specialize_addr == 0)
+		return -EINVAL;
+
+	zcfg = kzalloc(sizeof(*zcfg), GFP_KERNEL);
+	if (!zcfg)
+		return -ENOMEM;
+	kref_init(&zcfg->ref);
+	zcfg->pid = ucfg.pid;
+	zcfg->flags = ucfg.flags & ~ZFB_CFG_BOOTSTRAP;
+	zcfg->specialize_addr = ucfg.specialize_addr;
+
+	int rc;
+
+	spin_lock_irqsave(&zfb_lock, flags);
+	rc = zfb_replace_zcfg_locked(sess, ucfg.pid, zcfg, &old);
+	spin_unlock_irqrestore(&zfb_lock, flags);
+
+	if (rc != 0) {
+		kref_put(&zcfg->ref, zfb_zcfg_release);
+		return rc;
+	}
+	if (old)
+		kref_put(&old->ref, zfb_zcfg_release);
+	return 0;
+}
+
+static int zfb_ioctl_set_bootstrap(struct zfb_session *sess, unsigned long arg)
+{
+	struct zfb_bootstrap_cfg *ucfg;
+	struct zfb_zygote_cfg *zcfg = NULL, *old = NULL;
+	unsigned long flags;
+	__u32 i;
+	int ret = -EINVAL;
+
+	ucfg = kzalloc(sizeof(*ucfg), GFP_KERNEL);
+	if (!ucfg)
+		return -ENOMEM;
+	if (copy_from_user(ucfg, (void __user *)arg, sizeof(*ucfg))) {
+		ret = -EFAULT;
+		goto out_ucfg;
+	}
+
+	if (ucfg->pid == 0 || ucfg->specialize_addr == 0 ||
+	    ucfg->img_size == 0 || ucfg->img_size > ZFB_MAX_IMG_SIZE ||
+	    !PAGE_ALIGNED(ucfg->img_size) ||
+	    ucfg->copy_size > ucfg->img_size ||
+	    ucfg->rx_size > ucfg->img_size || !PAGE_ALIGNED(ucfg->rx_size) ||
+	    ucfg->entry_off >= ucfg->rx_size ||
+	    ucfg->zygisk_entry_off >= ucfg->img_size ||
+	    ucfg->desc_off > ucfg->img_size ||
+	    ucfg->img_size - ucfg->desc_off < sizeof(struct zfb_child_desc) ||
+	    ucfg->reloc_count > ZFB_MAX_RELOCS ||
+	    ucfg->mod_count > ZFB_MAX_MODS ||
+	    ucfg->extra_fd_count > ZFB_MAX_EXTRA_FDS ||
+	    ucfg->protected_count > ZFB_MAX_PROTECTED_UID ||
+	    ucfg->root_count > ZFB_MAX_ROOT_UID)
+		goto out_ucfg;
+
+	zcfg = kzalloc(sizeof(*zcfg), GFP_KERNEL);
+	if (!zcfg) {
+		ret = -ENOMEM;
+		goto out_ucfg;
+	}
+	kref_init(&zcfg->ref);
+	zcfg->pid = ucfg->pid;
+	zcfg->flags = ucfg->flags | ZFB_CFG_BOOTSTRAP;
+	zcfg->specialize_addr = ucfg->specialize_addr;
+	zcfg->img_size = ucfg->img_size;
+	zcfg->copy_size = ucfg->copy_size;
+	zcfg->entry_off = ucfg->entry_off;
+	zcfg->desc_off = ucfg->desc_off;
+	zcfg->zygisk_entry_off = ucfg->zygisk_entry_off;
+	zcfg->rx_size = ucfg->rx_size;
+	zcfg->ro_offset = ucfg->ro_offset;
+	zcfg->ro_size = ucfg->ro_size;
+	zcfg->rw_offset = ucfg->rw_offset;
+	zcfg->rw_size = ucfg->rw_size;
+	zcfg->linker_mode = ucfg->linker_mode;
+	zcfg->default_uid_flags = ucfg->default_uid_flags;
+	zcfg->protected_count = ucfg->protected_count;
+	zcfg->root_count = ucfg->root_count;
+	memcpy(zcfg->magic, ucfg->magic, sizeof(zcfg->magic));
+	zcfg->magic[sizeof(zcfg->magic) - 1] = '\0';
+	memcpy(zcfg->protected_appids, ucfg->protected_appids,
+	       sizeof(zcfg->protected_appids));
+	memcpy(zcfg->root_appids, ucfg->root_appids,
+	       sizeof(zcfg->root_appids));
+
+	if (ucfg->copy_size > 0) {
+		zcfg->img_buf = kvmalloc((size_t)ucfg->copy_size, GFP_KERNEL);
+		if (!zcfg->img_buf) {
+			ret = -ENOMEM;
+			goto err_zcfg;
+		}
+		if (copy_from_user(zcfg->img_buf,
+				   (const void __user *)(uintptr_t)ucfg->img_user_ptr,
+				   (size_t)ucfg->copy_size)) {
+			ret = -EFAULT;
+			goto err_zcfg;
+		}
+	}
+
+	if (ucfg->reloc_count > 0) {
+		size_t rsz = (size_t)ucfg->reloc_count * sizeof(*zcfg->relocs);
+
+		zcfg->relocs = kvmalloc(rsz, GFP_KERNEL);
+		if (!zcfg->relocs) {
+			ret = -ENOMEM;
+			goto err_zcfg;
+		}
+		if (copy_from_user(zcfg->relocs,
+				   (const void __user *)(uintptr_t)ucfg->relocs_user_ptr,
+				   rsz)) {
+			ret = -EFAULT;
+			goto err_zcfg;
+		}
+		for (i = 0; i < ucfg->reloc_count; i++) {
+			if (zcfg->relocs[i].offset > ucfg->img_size - sizeof(u64)) {
+				ret = -EINVAL;
+				goto err_zcfg;
+			}
+		}
+		zcfg->reloc_count = ucfg->reloc_count;
+	}
+
+	for (i = 0; i < ucfg->mod_count; i++) {
+		struct file *f = fget(ucfg->mod_fds[i]);
+
+		if (!f) {
+			ret = -EBADF;
+			goto err_zcfg;
+		}
+		zcfg->mod_files[zcfg->mod_count] = f;
+		memcpy(zcfg->mod_names[zcfg->mod_count], ucfg->mod_names[i],
+		       sizeof(zcfg->mod_names[0]));
+		zcfg->mod_names[zcfg->mod_count][sizeof(zcfg->mod_names[0]) - 1] = '\0';
+		zcfg->mod_count++;
+	}
+
+	for (i = 0; i < ucfg->extra_fd_count; i++) {
+		struct file *f = fget(ucfg->extra_fds[i]);
+
+		if (!f) {
+			ret = -EBADF;
+			goto err_zcfg;
+		}
+		zcfg->extra_files[zcfg->extra_fd_count] = f;
+		memcpy(zcfg->extra_tags[zcfg->extra_fd_count], ucfg->extra_tags[i],
+		       sizeof(zcfg->extra_tags[0]));
+		zcfg->extra_tags[zcfg->extra_fd_count][sizeof(zcfg->extra_tags[0]) - 1] = '\0';
+		zcfg->extra_fd_count++;
+	}
+
+	spin_lock_irqsave(&zfb_lock, flags);
+	ret = zfb_replace_zcfg_locked(sess, ucfg->pid, zcfg, &old);
+	spin_unlock_irqrestore(&zfb_lock, flags);
+
+	if (ret != 0)
+		goto err_zcfg;
+	if (old)
+		kref_put(&old->ref, zfb_zcfg_release);
+	kfree(ucfg);
+	return 0;
+
+err_zcfg:
+	kref_put(&zcfg->ref, zfb_zcfg_release);
+out_ucfg:
+	kfree(ucfg);
+	return ret;
+}
+
 static __poll_t zfb_poll(struct file *file, poll_table *wait)
 {
 	struct zfb_session *sess = file->private_data;
@@ -467,6 +1276,8 @@ static ssize_t zfb_read(struct file *file, char __user *buf, size_t count,
 	size_t got = 0;
 	unsigned long flags;
 
+	(void)ppos;
+
 	if (max_ev == 0)
 		return -EINVAL;
 	if (max_ev > ARRAY_SIZE(batch))
@@ -481,7 +1292,6 @@ static ssize_t zfb_read(struct file *file, char __user *buf, size_t count,
 		return -EAGAIN;
 
 	if (copy_to_user(buf, batch, got * sizeof(struct zfb_event))) {
-		/* Best-effort wake any children whose events could not be copied. */
 		if (!sess->watch_zygote_exec) {
 			while (got > 0)
 				zfb_resume_session_pid(sess, batch[--got].child_pid);
@@ -495,26 +1305,10 @@ static ssize_t zfb_read(struct file *file, char __user *buf, size_t count,
 static int zfb_set_zygote_exec_watch(struct zfb_session *sess, bool enable)
 {
 	unsigned long flags;
-	bool unreg = false;
-	int rc = 0;
 
 	mutex_lock(&zfb_reg_mutex);
 	if (enable) {
 		if (!sess->watch_zygote_exec) {
-			if (zfb_exec_watchers == 0) {
-				rc = register_trace_sched_process_exec(zfb_on_exec, NULL);
-				if (rc) {
-					mutex_unlock(&zfb_reg_mutex);
-					return rc;
-				}
-				rc = register_trace_sched_process_exit(zfb_on_exit, NULL);
-				if (rc) {
-					unregister_trace_sched_process_exec(zfb_on_exec, NULL);
-					tracepoint_synchronize_unregister();
-					mutex_unlock(&zfb_reg_mutex);
-					return rc;
-				}
-			}
 			spin_lock_irqsave(&zfb_lock, flags);
 			sess->watch_zygote_exec = true;
 			spin_unlock_irqrestore(&zfb_lock, flags);
@@ -530,13 +1324,6 @@ static int zfb_set_zygote_exec_watch(struct zfb_session *sess, bool enable)
 		if (zfb_exec_watchers > 0) {
 			zfb_exec_watchers--;
 			WRITE_ONCE(zfb_exec_watchers_fast, zfb_exec_watchers);
-			if (zfb_exec_watchers == 0)
-				unreg = true;
-		}
-		if (unreg) {
-			unregister_trace_sched_process_exit(zfb_on_exit, NULL);
-			unregister_trace_sched_process_exec(zfb_on_exec, NULL);
-			tracepoint_synchronize_unregister();
 		}
 	}
 	mutex_unlock(&zfb_reg_mutex);
@@ -547,29 +1334,33 @@ static long zfb_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct zfb_session *sess = file->private_data;
 	unsigned long flags;
-	__u32 pid = 0;
+	__u32 val = 0;
 	struct zfb_stats st;
+	struct zfb_zygote_cfg *old;
 	int ret;
 
 	switch (cmd) {
 	case ZFB_IOC_WATCH_PID:
-		if (copy_from_user(&pid, (void __user *)arg, sizeof(pid)))
+		if (copy_from_user(&val, (void __user *)arg, sizeof(val)))
 			return -EFAULT;
 		spin_lock_irqsave(&zfb_lock, flags);
-		ret = zfb_ring_watch(&sess->ring, pid);
+		ret = zfb_ring_watch(&sess->ring, val);
 		if (ret == 0)
 			zfb_rebuild_fast_watch_locked();
 		spin_unlock_irqrestore(&zfb_lock, flags);
 		return ret;
 
 	case ZFB_IOC_UNWATCH_PID:
-		if (copy_from_user(&pid, (void __user *)arg, sizeof(pid)))
+		if (copy_from_user(&val, (void __user *)arg, sizeof(val)))
 			return -EFAULT;
 		spin_lock_irqsave(&zfb_lock, flags);
-		ret = zfb_ring_unwatch(&sess->ring, pid);
+		ret = zfb_ring_unwatch(&sess->ring, val);
+		(void)zfb_replace_zcfg_locked(sess, val, NULL, &old);
 		if (ret == 0)
 			zfb_rebuild_fast_watch_locked();
 		spin_unlock_irqrestore(&zfb_lock, flags);
+		if (old)
+			kref_put(&old->ref, zfb_zcfg_release);
 		return ret;
 
 	case ZFB_IOC_GET_STATS:
@@ -581,14 +1372,45 @@ static long zfb_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return 0;
 
 	case ZFB_IOC_RESUME_PID:
-		if (copy_from_user(&pid, (void __user *)arg, sizeof(pid)))
+		if (copy_from_user(&val, (void __user *)arg, sizeof(val)))
 			return -EFAULT;
-		return zfb_resume_session_pid(sess, pid);
+		return zfb_resume_session_pid(sess, val);
 
 	case ZFB_IOC_WATCH_ZYGOTE_EXEC:
-		if (copy_from_user(&pid, (void __user *)arg, sizeof(pid)))
+		if (copy_from_user(&val, (void __user *)arg, sizeof(val)))
 			return -EFAULT;
-		return zfb_set_zygote_exec_watch(sess, pid != 0);
+		return zfb_set_zygote_exec_watch(sess, val != 0);
+
+	case ZFB_IOC_SET_FILTER:
+		return zfb_ioctl_set_filter(sess, arg);
+
+	case ZFB_IOC_SKIP_UID_ADD:
+		if (copy_from_user(&val, (void __user *)arg, sizeof(val)))
+			return -EFAULT;
+		val %= 100000U;
+		if (val >= ZFB_MAX_SKIP_APPID)
+			return -EINVAL;
+		if (sess->skip_bitmap)
+			set_bit(val, sess->skip_bitmap);
+		return 0;
+
+	case ZFB_IOC_SKIP_UID_DEL:
+		if (copy_from_user(&val, (void __user *)arg, sizeof(val)))
+			return -EFAULT;
+		val %= 100000U;
+		if (val >= ZFB_MAX_SKIP_APPID)
+			return -EINVAL;
+		if (sess->skip_bitmap)
+			clear_bit(val, sess->skip_bitmap);
+		return 0;
+
+	case ZFB_IOC_SKIP_UID_CLEAR:
+		if (sess->skip_bitmap)
+			bitmap_zero(sess->skip_bitmap, ZFB_MAX_SKIP_APPID);
+		return 0;
+
+	case ZFB_IOC_SET_BOOTSTRAP:
+		return zfb_ioctl_set_bootstrap(sess, arg);
 
 	default:
 		return -ENOTTY;
@@ -599,18 +1421,25 @@ static int zfb_release(struct inode *inode, struct file *file)
 {
 	struct zfb_session *sess = file->private_data;
 	struct zfb_waiter *w, *tmp;
+	struct zfb_zygote_cfg *old_cfgs[ZFB_MAX_WATCHED];
 	LIST_HEAD(to_wake);
 	unsigned long flags;
+	unsigned int i;
 	bool last = false;
 	bool was_exec = false;
-	bool unreg_exec = false;
 
+	(void)inode;
 	mutex_lock(&zfb_reg_mutex);
 
 	spin_lock_irqsave(&zfb_lock, flags);
+	WRITE_ONCE(sess->closed, true);
 	was_exec = sess->watch_zygote_exec;
 	sess->watch_zygote_exec = false;
 	list_del(&sess->node);
+	for (i = 0; i < ZFB_MAX_WATCHED; i++) {
+		old_cfgs[i] = sess->zcfgs[i];
+		sess->zcfgs[i] = NULL;
+	}
 	zfb_rebuild_fast_watch_locked();
 	if (was_exec && zfb_exec_watchers <= 1)
 		zfb_exec_pid_clear_locked();
@@ -621,7 +1450,11 @@ static int zfb_release(struct inode *inode, struct file *file)
 	}
 	spin_unlock_irqrestore(&zfb_lock, flags);
 
-	/* Wake paused children immediately before waiting for tracepoint RCU grace period. */
+	for (i = 0; i < ZFB_MAX_WATCHED; i++) {
+		if (old_cfgs[i])
+			kref_put(&old_cfgs[i]->ref, zfb_zcfg_release);
+	}
+
 	list_for_each_entry_safe(w, tmp, &to_wake, wake_node) {
 		list_del_init(&w->wake_node);
 		wake_up_all(&w->wq);
@@ -631,26 +1464,22 @@ static int zfb_release(struct inode *inode, struct file *file)
 	if (was_exec && zfb_exec_watchers > 0) {
 		zfb_exec_watchers--;
 		WRITE_ONCE(zfb_exec_watchers_fast, zfb_exec_watchers);
-		if (zfb_exec_watchers == 0)
-			unreg_exec = true;
 	}
 	if (zfb_active_sessions > 0) {
 		zfb_active_sessions--;
 		if (zfb_active_sessions == 0)
 			last = true;
 	}
-	if (unreg_exec) {
+	if (last) {
+		unregister_trace_sched_process_fork(zfb_on_fork, NULL);
 		unregister_trace_sched_process_exit(zfb_on_exit, NULL);
 		unregister_trace_sched_process_exec(zfb_on_exec, NULL);
-	}
-	if (last)
-		unregister_trace_sched_process_fork(zfb_on_fork, NULL);
-	if (unreg_exec || last)
 		tracepoint_synchronize_unregister();
+	}
 
 	mutex_unlock(&zfb_reg_mutex);
 
-	kfree(sess);
+	kref_put(&sess->ref, zfb_session_release);
 	return 0;
 }
 
@@ -665,6 +1494,61 @@ static const struct file_operations zfb_fops = {
 	.llseek = noop_llseek,
 };
 
+static long zfb_handle_self_finish(u64 token, unsigned long mode,
+				   unsigned long arg4, unsigned long arg5)
+{
+	struct zfb_finish_rec *rec = NULL, *cur, *tmp;
+	unsigned long flags;
+	__u32 tgid;
+
+	if (token == 0 || arg4 != 0 || arg5 != 0 ||
+	    READ_ONCE(zfb_finish_count) == 0)
+		return -ENOSYS;
+
+	tgid = (__u32)task_tgid_nr(current);
+	spin_lock_irqsave(&zfb_lock, flags);
+	list_for_each_entry_safe(cur, tmp, &zfb_finish_recs, node) {
+		if (cur->tgid == tgid && cur->token == token) {
+			list_del_init(&cur->node);
+			if (zfb_finish_count > 0)
+				zfb_finish_count--;
+			rec = cur;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&zfb_lock, flags);
+
+	if (!rec)
+		return -ENOSYS;
+
+	if (mode == ZFB_FINISH_UNMAP_SKIP) {
+		__u32 uid = rec->orig_uid;
+		__u32 appid = uid % 100000U;
+
+		if (uid >= 10000U && appid < ZFB_MAX_SKIP_APPID &&
+		    !zfb_is_protected_appid(rec->zcfg, appid) &&
+		    rec->sess->skip_bitmap)
+			set_bit(appid, rec->sess->skip_bitmap);
+	}
+
+	if (mode != ZFB_FINISH_KEEP_MAP) {
+		vm_munmap(rec->mapped_base, rec->mapped_size);
+#ifdef CONFIG_ARM64
+		{
+			struct pt_regs *regs = current_pt_regs();
+
+			regs->pc = rec->orig_lr;
+			regs->pstate &= ~(3UL << 10);
+		}
+#endif
+	}
+
+	kref_put(&rec->zcfg->ref, zfb_zcfg_release);
+	kref_put(&rec->sess->ref, zfb_session_release);
+	kfree(rec);
+	return 0;
+}
+
 long zfb_try_prctl(int option, unsigned long arg2, unsigned long arg3,
 		   unsigned long arg4, unsigned long arg5)
 {
@@ -673,6 +1557,8 @@ long zfb_try_prctl(int option, unsigned long arg2, unsigned long arg3,
 	int fd;
 	int rc;
 
+	if (option == ZFB_PRCTL_SELF_FINISH)
+		return zfb_handle_self_finish((u64)arg2, arg3, arg4, arg5);
 	if (option != ZFB_PRCTL_OPEN_FD)
 		return -ENOSYS;
 	if (!uid_eq(current_euid(), GLOBAL_ROOT_UID))
@@ -686,6 +1572,12 @@ long zfb_try_prctl(int option, unsigned long arg2, unsigned long arg3,
 	sess = kzalloc(sizeof(*sess), GFP_KERNEL);
 	if (!sess)
 		return -ENOMEM;
+	sess->skip_bitmap = bitmap_zalloc(ZFB_MAX_SKIP_APPID, GFP_KERNEL);
+	if (!sess->skip_bitmap) {
+		kfree(sess);
+		return -ENOMEM;
+	}
+	kref_init(&sess->ref);
 	zfb_ring_init(&sess->ring);
 	INIT_LIST_HEAD(&sess->node);
 	INIT_LIST_HEAD(&sess->waiters);
@@ -693,24 +1585,35 @@ long zfb_try_prctl(int option, unsigned long arg2, unsigned long arg3,
 
 	mutex_lock(&zfb_reg_mutex);
 	if (zfb_active_sessions == 0) {
+		rc = register_trace_sched_process_exec(zfb_on_exec, NULL);
+		if (rc)
+			goto err_unlock;
+		rc = register_trace_sched_process_exit(zfb_on_exit, NULL);
+		if (rc) {
+			unregister_trace_sched_process_exec(zfb_on_exec, NULL);
+			tracepoint_synchronize_unregister();
+			goto err_unlock;
+		}
 		rc = register_trace_sched_process_fork(zfb_on_fork, NULL);
 		if (rc) {
-			mutex_unlock(&zfb_reg_mutex);
-			kfree(sess);
-			return rc;
+			unregister_trace_sched_process_exit(zfb_on_exit, NULL);
+			unregister_trace_sched_process_exec(zfb_on_exec, NULL);
+			tracepoint_synchronize_unregister();
+			goto err_unlock;
 		}
 	}
 
 	fd = anon_inode_getfd("[eventfd]", &zfb_fops, sess,
 			      O_CLOEXEC | O_NONBLOCK);
 	if (fd < 0) {
+		rc = fd;
 		if (zfb_active_sessions == 0) {
 			unregister_trace_sched_process_fork(zfb_on_fork, NULL);
+			unregister_trace_sched_process_exit(zfb_on_exit, NULL);
+			unregister_trace_sched_process_exec(zfb_on_exec, NULL);
 			tracepoint_synchronize_unregister();
 		}
-		mutex_unlock(&zfb_reg_mutex);
-		kfree(sess);
-		return fd;
+		goto err_unlock;
 	}
 
 	spin_lock_irqsave(&zfb_lock, flags);
@@ -720,4 +1623,10 @@ long zfb_try_prctl(int option, unsigned long arg2, unsigned long arg3,
 	mutex_unlock(&zfb_reg_mutex);
 
 	return fd;
+
+err_unlock:
+	mutex_unlock(&zfb_reg_mutex);
+	bitmap_free(sess->skip_bitmap);
+	kfree(sess);
+	return rc;
 }

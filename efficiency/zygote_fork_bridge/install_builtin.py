@@ -17,41 +17,13 @@ SYS_INCLUDE_ANCHOR = "#include <linux/prctl.h>\n"
 SYS_INCLUDE_LINE = '#include "zfb_core.h"\n'
 SYS_SEAM = "\terror = 0;\n\tswitch (option) {\n"
 SYS_HOOK = (
-    "\tif (unlikely(option == ZFB_PRCTL_OPEN_FD)) {\n"
+    "\tif (unlikely(option == ZFB_PRCTL_OPEN_FD || option == ZFB_PRCTL_SELF_FINISH)) {\n"
     "\t\tlong zfb_rc = zfb_try_prctl(option, arg2, arg3, arg4, arg5);\n"
     "\t\tif (zfb_rc != -ENOSYS)\n"
     "\t\t\treturn zfb_rc;\n"
     "\t}\n"
 )
 KBUILD_LINE = "obj-y += zfb_core.o"
-
-PCT_INCLUDE_ANCHOR = "#include <linux/task_work.h>\n"
-PCT_INCLUDE_LINES = (
-    "#include <linux/cred.h>\n"
-    "#include <linux/capability.h>\n"
-    "#include <linux/user_namespace.h>\n"
-)
-PCT_SEAM = "\treturn pid_has_task(pid, PIDTYPE_TGID) ? pid : NULL;\n"
-PCT_MARKER = "/* zfb: hidepid cross-uid cpuclock guard */"
-PCT_REPLACEMENT = (
-    f"\t{PCT_MARKER}\n"
-    "\t{\n"
-    "\t\tstruct task_struct *tsk = pid_task(pid, PIDTYPE_TGID);\n"
-    "\n"
-    "\t\tif (!tsk)\n"
-    "\t\t\treturn NULL;\n"
-    "\t\tif (tsk != current && !same_thread_group(tsk, current)) {\n"
-    "\t\t\tkuid_t ceuid = current_euid();\n"
-    "\n"
-    "\t\t\tif (from_kuid_munged(&init_user_ns, ceuid) >= 10000 &&\n"
-    "\t\t\t    !uid_eq(ceuid, task_euid(tsk)) &&\n"
-    "\t\t\t    !in_group_p(KGIDT_INIT(3009)) &&\n"
-    "\t\t\t    !ns_capable_noaudit(&init_user_ns, CAP_SYS_PTRACE))\n"
-    "\t\t\t\treturn NULL;\n"
-    "\t\t}\n"
-    "\t\treturn pid;\n"
-    "\t}\n"
-)
 
 
 def verify_kernel_version(kernel: Path) -> None:
@@ -91,25 +63,6 @@ def install(kernel: Path) -> None:
             fh.write(sys_text)
         with open(kbuild, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(kbuild_text.rstrip("\n") + f"\n{KBUILD_LINE}\n")
-
-    pct_c = kdir / "time" / "posix-cpu-timers.c"
-    if pct_c.is_file():
-        pct_text = pct_c.read_text(encoding="utf-8")
-        if PCT_MARKER not in pct_text:
-            if pct_text.count(PCT_INCLUDE_ANCHOR) != 1:
-                raise SystemExit(
-                    "Cannot locate unique #include <linux/task_work.h> in kernel/time/posix-cpu-timers.c"
-                )
-            if pct_text.count(PCT_SEAM) != 1:
-                raise SystemExit(
-                    "Cannot locate unique pid_for_clock seam in kernel/time/posix-cpu-timers.c"
-                )
-            pct_text = pct_text.replace(
-                PCT_INCLUDE_ANCHOR, PCT_INCLUDE_ANCHOR + PCT_INCLUDE_LINES, 1
-            )
-            pct_text = pct_text.replace(PCT_SEAM, PCT_REPLACEMENT, 1)
-            with open(pct_c, "w", encoding="utf-8", newline="\n") as fh:
-                fh.write(pct_text)
 
 
 def main() -> None:

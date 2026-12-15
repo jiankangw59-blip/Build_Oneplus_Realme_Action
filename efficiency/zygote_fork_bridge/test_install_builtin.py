@@ -3,7 +3,7 @@
 import tempfile
 from pathlib import Path
 
-from install_builtin import KBUILD_LINE, PCT_MARKER, SOURCES, install
+from install_builtin import KBUILD_LINE, SOURCES, install
 
 
 MOCK_SYS_C = """// SPDX-License-Identifier: GPL-2.0
@@ -65,9 +65,10 @@ def test_tree(sublevel: str) -> None:
         )
         assert sys_after_1.count('#include "zfb_core.h"') == 1
         assert sys_after_1.count("zfb_try_prctl(") == 1
+        assert sys_after_1.count("ZFB_PRCTL_SELF_FINISH") == 1
         assert mk_after_1.count(KBUILD_LINE) == 1
-        assert pct_after_1.count(PCT_MARKER) == 1
-        assert pct_after_1.count("ns_capable_noaudit(&init_user_ns, CAP_SYS_PTRACE)") == 1
+        # Stock posix-cpu-timers.c must remain completely unmodified
+        assert pct_after_1 == MOCK_PCT_C
 
         # Second install must be a clean no-op (idempotent)
         install(root)
@@ -75,13 +76,13 @@ def test_tree(sublevel: str) -> None:
         assert (root / "kernel" / "Makefile").read_text(encoding="utf-8") == mk_after_1
         assert (
             root / "kernel" / "time" / "posix-cpu-timers.c"
-        ).read_text(encoding="utf-8") == pct_after_1
+        ).read_text(encoding="utf-8") == MOCK_PCT_C
 
 
 def main() -> None:
     test_tree("89")
     test_tree("118")
-    print("PASS test_install_builtin (6.6.89 & 6.6.118 + idempotent)")
+    print("PASS test_install_builtin (6.6.89 & 6.6.118 + idempotent + stock posix-cpu-timers)")
 
 
 if __name__ == "__main__":
