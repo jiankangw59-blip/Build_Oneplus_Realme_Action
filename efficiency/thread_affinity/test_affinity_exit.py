@@ -358,7 +358,9 @@ def region(source, first, stop):
 
 def check_status_size(source):
     status = region(source, "static ssize_t control_read(", "static const struct file_operations control_ops")
-    capacity = int(re.search(r"char stats\[(\d+)\];", status)[1])
+    match = re.search(r"char stats\[(\d+)\];|stats\s*=\s*kmalloc\((\d+),", status)
+    assert match is not None
+    capacity = int(match[1] or match[2])
     format_part = region(status, "len = scnprintf", "\n\t\trevision,")
     fmt = "".join(re.findall(r'"([^"]+)"', format_part)).replace(r"\n", "\n")
     assert fmt.startswith("revision=%u\nrules=%u\nvalidated=%u\nleases=%u\npending=%d\n"
