@@ -1,6 +1,6 @@
 config FRAME_POLICY
 	bool "Event-driven Android frame and Scene frequency policies"
-	depends on ARM64 && UPROBES && CPU_FREQ && PM && TRACING
+	depends on ARM64 && CPU_FREQ && PM && TRACING
 	depends on PERF_EVENTS && SYNC_FILE && INPUT
 	default n
 	help

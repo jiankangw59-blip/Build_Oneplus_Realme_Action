@@ -32,12 +32,14 @@
 #include <linux/sync_file.h>
 #include <linux/threads.h>
 #include <linux/uaccess.h>
-#include <linux/uprobes.h>
 #include <linux/user_namespace.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 #include <trace/events/sched.h>
-#include <asm/ptrace.h>
+#if IS_ENABLED(CONFIG_ANDROID_BINDER_IPC)
+#include "binder_internal.h"
+#include "binder_trace.h"
+#endif
 
 #include "../frame_policy.h"
 #include "frame_control.h"
@@ -68,9 +70,10 @@ struct fp_cpu_request {
 
 struct fp_call {
 	pid_t tid;
+	int debug_id;
 	u64 start_time, generation, surface, entered_ns;
-	struct dma_fence *fence;
-	bool gpu_ready;
+	bool has_layer_node;
+	bool committed;
 };
 
 struct fp_fence_watch {
@@ -172,8 +175,6 @@ static u32 gpu_mode_original, gpu_mode_last;
 static bool gpu_mode_owned, gpu_mode_conflict;
 static struct task_struct *target;
 static struct mm_struct *target_mm;
-static struct file *probe_file;
-static struct uprobe_consumer consumer;
 static struct fp_call calls[FP_CALLS];
 static struct fp_fence_watch gpu_watches[FP_CALLS];
 static struct fp_control gpu_control;
@@ -228,6 +229,8 @@ static const struct fp_game_rule *active_game_rule(void);
 static u32 snap_game_ceiling(struct cpufreq_policy *policy, u32 target_khz,
 			    const struct fp_limits *limits);
 static void reset_frame_history(void);
+static int register_game_frame_hooks(void);
+static void unregister_game_frame_hooks(void);
 static DECLARE_WORK(control_work, apply_control);
 static DECLARE_WORK(frame_work, apply_frame);
 static DECLARE_WORK(scene_work, apply_scene);
@@ -718,20 +721,20 @@ static void stop_game(void)
 	memset(game_cap_valid, 0, sizeof(game_cap_valid));
 	memset(cpu_loads, 0, sizeof(cpu_loads));
 	if (registered) {
-		uprobe_unregister(file_inode(probe_file), configuration.probe_offset, &consumer);
+		unregister_game_frame_hooks();
 		registered = false;
 	}
 	for (i = 0; i < FP_CALLS; i++) {
 		struct dma_fence *fence;
 
 		spin_lock_irqsave(&frame_lock, flags);
-		fence = calls[i].fence;
-		calls[i].fence = NULL;
 		calls[i].tid = 0;
+		calls[i].debug_id = 0;
+		calls[i].committed = false;
+		calls[i].has_layer_node = false;
 		spin_unlock_irqrestore(&frame_lock, flags);
-		dma_fence_put(fence);
 		/*
-		 * No new callbacks can be armed after uprobe_unregister().
+		 * No new callbacks can be armed after tracepoint_synchronize_unregister().
 		 * Never acquire a fence lock while holding frame_lock.
 		 */
 		spin_lock_irqsave(&frame_lock, flags);
@@ -747,17 +750,17 @@ static void stop_game(void)
 		}
 		dma_fence_put(fence);
 	}
-	if (probe_file) {
-		fput(probe_file);
-		probe_file = NULL;
-	}
 	if (target_mm) {
-		mmput(target_mm);
-		target_mm = NULL;
+		struct mm_struct *old_mm = target_mm;
+
+		WRITE_ONCE(target_mm, NULL);
+		mmput(old_mm);
 	}
 	if (target) {
-		put_task_struct(target);
-		target = NULL;
+		struct task_struct *old_target = target;
+
+		WRITE_ONCE(target, NULL);
+		put_task_struct(old_target);
 	}
 }
 
@@ -799,55 +802,6 @@ static struct task_struct *find_game(const char *package)
 		put_task_struct(leaders[i]);
 	kvfree(leaders);
 	return full ? ERR_PTR(-EAGAIN) : result;
-}
-
-static bool probe_filter(struct uprobe_consumer *self, enum uprobe_filter_ctx context,
-			 struct mm_struct *mm)
-{
-	return mm == READ_ONCE(target_mm);
-}
-
-static int probe_entry(struct uprobe_consumer *self, struct pt_regs *regs)
-{
-	struct fp_call *slot = NULL;
-	struct dma_fence *fence = NULL;
-	unsigned long flags;
-	unsigned int i;
-	pid_t tid = task_pid_nr(current);
-
-	if ((int)regs->regs[2] >= 0 && current->mm == READ_ONCE(target_mm))
-		fence = sync_file_get_fence((int)regs->regs[2]);
-	spin_lock_irqsave(&frame_lock, flags);
-	if (!game_active || applied_generation != generation || current->mm != target_mm)
-		goto out;
-	for (i = 0; i < FP_CALLS; i++) {
-		if (calls[i].tid == tid) {
-			/* Reentrant calls have no unambiguous outer Surface token. */
-			calls[i].surface = 0;
-			frame_errors++;
-			goto out;
-		}
-		if (!slot && !calls[i].tid)
-			slot = &calls[i];
-	}
-	if (slot) {
-		*slot = (struct fp_call){
-			.tid = tid,
-			.start_time = current->start_boottime,
-			.generation = generation,
-			.surface = regs->regs[0],
-			.entered_ns = ktime_get_ns(),
-			.fence = fence,
-			.gpu_ready = (int)regs->regs[2] == -1,
-		};
-		fence = NULL;
-	} else {
-		frame_errors++;
-	}
-out:
-	spin_unlock_irqrestore(&frame_lock, flags);
-	dma_fence_put(fence);
-	return 0;
 }
 
 static void record_gpu_wait(u64 epoch, u64 rate_epoch, u64 entered_ns, u64 pending)
@@ -980,39 +934,19 @@ static bool enqueue_fas_frame(struct fp_fas_event event)
 	return false;
 }
 
-static int probe_return(struct uprobe_consumer *self, unsigned long function,
-			struct pt_regs *regs)
+/* The fence reference is consumed on every path. */
+static __maybe_unused void record_game_frame(u64 surface, u64 epoch, u64 entered_ns, u64 now,
+					     struct dma_fence *fence, bool gpu_ready_now)
 {
-	u64 now, surface = 0, epoch = 0;
-	u64 entered_ns = 0, rate_epoch = 0, interval_ns = 0;
-	struct dma_fence *fence = NULL;
+	u64 rate_epoch = 0, interval_ns = 0;
 	unsigned long flags;
 	unsigned int i, selected = FP_STREAMS, old_selected, fps;
-	bool schedule = false, use_fence = false, gpu_ready_now = false;
-	pid_t tid = task_pid_nr(current);
+	bool schedule = false, use_fence = false;
 
 	spin_lock_irqsave(&frame_lock, flags);
-	now = ktime_get_ns();
-	for (i = 0; i < FP_CALLS; i++) {
-		if (calls[i].tid != tid)
-			continue;
-		if (calls[i].start_time == current->start_boottime) {
-			surface = calls[i].surface;
-			epoch = calls[i].generation;
-			entered_ns = calls[i].entered_ns;
-			gpu_ready_now = calls[i].gpu_ready;
-		}
-		fence = calls[i].fence;
-		calls[i].fence = NULL;
-		calls[i].tid = 0;
-		break;
-	}
-	if (!surface || !game_active || epoch != generation || current->mm != target_mm)
+	if (!surface || !game_active || epoch != generation ||
+	    applied_generation != generation || current->mm != target_mm)
 		goto out;
-	if ((long)regs_return_value(regs)) {
-		frame_errors++;
-		goto out;
-	}
 	frames_seen++;
 	if (last_frame_ns && now - last_frame_ns >= FP_INACTIVITY_NS)
 		reset_frame_history();
@@ -1107,16 +1041,200 @@ out:
 		dma_fence_put(fence);
 	if (schedule)
 		queue_work(policy_wq, &frame_work);
+}
+
+#if IS_ENABLED(CONFIG_ANDROID_BINDER_IPC)
+static bool is_surfaceflinger_proc(const struct binder_proc *proc)
+{
+	if (!proc || !proc->tsk || !proc->cred)
+		return false;
+	if (!uid_eq(proc->cred->uid, KUIDT_INIT(1000)))
+		return false;
+	return !strcmp(proc->tsk->comm, "surfaceflinger");
+}
+
+static void fp_binder_transaction(void *data, bool reply,
+				  struct binder_transaction *t,
+				  struct binder_node *target_node)
+{
+	struct fp_call *slot = NULL;
+	unsigned long flags;
+	unsigned int i;
+	pid_t tid;
+	u64 entered_ns;
+
+	if (reply || !t || current->mm != READ_ONCE(target_mm))
+		return;
+	if (!is_surfaceflinger_proc(t->to_proc))
+		return;
+	tid = task_pid_nr(current);
+	entered_ns = ktime_get_ns();
+	spin_lock_irqsave(&frame_lock, flags);
+	if (!game_active || applied_generation != generation || current->mm != target_mm)
+		goto out;
+	for (i = 0; i < FP_CALLS; i++) {
+		if (calls[i].tid == tid) {
+			slot = &calls[i];
+			break;
+		}
+		if (!slot && !calls[i].tid)
+			slot = &calls[i];
+	}
+	if (!slot) {
+		slot = &calls[0];
+		for (i = 1; i < FP_CALLS; i++) {
+			if (calls[i].entered_ns < slot->entered_ns)
+				slot = &calls[i];
+		}
+	}
+	*slot = (struct fp_call){
+		.tid = tid,
+		.debug_id = t->debug_id,
+		.start_time = current->start_boottime,
+		.generation = generation,
+		.surface = target_node ? ((u64)(u32)target_node->debug_id | BIT_ULL(63)) : 0,
+		.entered_ns = entered_ns,
+		.has_layer_node = false,
+		.committed = false,
+	};
+out:
+	spin_unlock_irqrestore(&frame_lock, flags);
+}
+
+static void fp_binder_ref_to_node(void *data, struct binder_transaction *t,
+				  struct binder_node *node,
+				  struct binder_ref_data *rdata)
+{
+	unsigned long flags;
+	unsigned int i;
+	pid_t tid;
+
+	if (!t || !node || current->mm != READ_ONCE(target_mm))
+		return;
+	if (!is_surfaceflinger_proc(node->proc))
+		return;
+	tid = task_pid_nr(current);
+	spin_lock_irqsave(&frame_lock, flags);
+	if (!game_active || current->mm != target_mm)
+		goto out;
+	for (i = 0; i < FP_CALLS; i++) {
+		if (calls[i].tid == tid && calls[i].debug_id == t->debug_id &&
+		    calls[i].start_time == current->start_boottime) {
+			if (!calls[i].has_layer_node && !calls[i].committed && node->debug_id) {
+				calls[i].surface = (u64)(u32)node->debug_id;
+				calls[i].has_layer_node = true;
+			}
+			break;
+		}
+	}
+out:
+	spin_unlock_irqrestore(&frame_lock, flags);
+}
+
+static void fp_binder_fd_send(void *data, struct binder_transaction *t,
+			      int fd, size_t offset)
+{
+	struct dma_fence *fence;
+	u64 surface = 0, epoch = 0, entered_ns = 0, now;
+	unsigned long flags;
+	unsigned int i;
+	pid_t tid;
+	bool matched = false;
+
+	if (!t || fd < 0 || current->mm != READ_ONCE(target_mm))
+		return;
+	tid = task_pid_nr(current);
+	spin_lock_irqsave(&frame_lock, flags);
+	if (game_active && current->mm == target_mm) {
+		for (i = 0; i < FP_CALLS; i++) {
+			if (calls[i].tid == tid && calls[i].debug_id == t->debug_id &&
+			    calls[i].start_time == current->start_boottime &&
+			    !calls[i].committed) {
+				matched = true;
+				break;
+			}
+		}
+	}
+	spin_unlock_irqrestore(&frame_lock, flags);
+	if (!matched)
+		return;
+
+	fence = sync_file_get_fence(fd);
+	if (!fence)
+		return;
+
+	now = ktime_get_ns();
+	spin_lock_irqsave(&frame_lock, flags);
+	matched = false;
+	if (game_active && current->mm == target_mm) {
+		for (i = 0; i < FP_CALLS; i++) {
+			if (calls[i].tid == tid && calls[i].debug_id == t->debug_id &&
+			    calls[i].start_time == current->start_boottime &&
+			    !calls[i].committed) {
+				calls[i].committed = true;
+				surface = calls[i].surface;
+				epoch = calls[i].generation;
+				entered_ns = calls[i].entered_ns;
+				matched = true;
+				break;
+			}
+		}
+	}
+	spin_unlock_irqrestore(&frame_lock, flags);
+	if (!matched || !surface) {
+		dma_fence_put(fence);
+		return;
+	}
+	record_game_frame(surface, epoch, entered_ns, now, fence, false);
+}
+
+static int register_game_frame_hooks(void)
+{
+	int error;
+
+	error = register_trace_binder_transaction(fp_binder_transaction, NULL);
+	if (error)
+		return error;
+	error = register_trace_binder_transaction_ref_to_node(fp_binder_ref_to_node, NULL);
+	if (error) {
+		unregister_trace_binder_transaction(fp_binder_transaction, NULL);
+		tracepoint_synchronize_unregister();
+		return error;
+	}
+	error = register_trace_binder_transaction_fd_send(fp_binder_fd_send, NULL);
+	if (error) {
+		unregister_trace_binder_transaction_ref_to_node(fp_binder_ref_to_node, NULL);
+		unregister_trace_binder_transaction(fp_binder_transaction, NULL);
+		tracepoint_synchronize_unregister();
+		return error;
+	}
 	return 0;
 }
+
+static void unregister_game_frame_hooks(void)
+{
+	unregister_trace_binder_transaction_fd_send(fp_binder_fd_send, NULL);
+	unregister_trace_binder_transaction_ref_to_node(fp_binder_ref_to_node, NULL);
+	unregister_trace_binder_transaction(fp_binder_transaction, NULL);
+	tracepoint_synchronize_unregister();
+}
+#else
+static int register_game_frame_hooks(void)
+{
+	return -EOPNOTSUPP;
+}
+
+static void unregister_game_frame_hooks(void)
+{
+}
+#endif
 
 static int start_game(void)
 {
 	const struct fp_game_rule *rule = active_game_rule();
-	u8 bytes[sizeof(configuration.probe_bytes)];
-	loff_t offset = configuration.probe_offset;
+	struct task_struct *found;
+	struct mm_struct *mm;
 	unsigned long flags;
-	ssize_t count;
 	int error;
 
 #if IS_ENABLED(CONFIG_FRAME_POLICY_KUNIT_TEST)
@@ -1127,10 +1245,9 @@ static int start_game(void)
 		test_activity_present_at_game_start = status.registered || status.deadline_valid;
 	}
 #endif
-	target = find_game(foreground);
-	if (IS_ERR(target)) {
-		error = PTR_ERR(target);
-		target = NULL;
+	found = find_game(foreground);
+	if (IS_ERR(found)) {
+		error = PTR_ERR(found);
 		if (error == -EAGAIN) {
 			if (policy_wq)
 				queue_work(policy_wq, &control_work);
@@ -1138,25 +1255,15 @@ static int start_game(void)
 		}
 		return error;
 	}
-	if (!target)
+	if (!found)
 		return 0; /* The process exec event will retry this transition. */
-	target_mm = get_task_mm(target);
-	if (!target_mm) {
-		put_task_struct(target);
-		target = NULL;
+	mm = get_task_mm(found);
+	if (!mm) {
+		put_task_struct(found);
 		return 0; /* Transient exit race; retry on next exec/control event. */
 	}
-	probe_file = filp_open("/system/lib64/libgui.so", O_RDONLY | O_LARGEFILE, 0);
-	if (IS_ERR(probe_file)) {
-		error = PTR_ERR(probe_file);
-		probe_file = NULL;
-		goto fail;
-	}
-	count = kernel_read(probe_file, bytes, sizeof(bytes), &offset);
-	if (count != sizeof(bytes) || memcmp(bytes, configuration.probe_bytes, sizeof(bytes))) {
-		error = -ESTALE;
-		goto fail;
-	}
+	WRITE_ONCE(target, found);
+	WRITE_ONCE(target_mm, mm);
 	spin_lock_irqsave(&frame_lock, flags);
 	active_game_fps_count = rule && rule->fps_count ? rule->fps_count : configuration.fps_count;
 	memcpy(active_game_fps, rule && rule->fps_count ? rule->fps_values : configuration.fps_values,
@@ -1171,7 +1278,7 @@ static int start_game(void)
 		if (error)
 			goto fail;
 	}
-	error = uprobe_register(file_inode(probe_file), configuration.probe_offset, &consumer);
+	error = register_game_frame_hooks();
 	if (!error) {
 		registered = true;
 		return 0;
@@ -2555,8 +2662,8 @@ static int validate_configuration(const struct fp_config *config)
 	    !config->fps_count || config->fps_count > FP_MAX_RATES ||
 	    !config->cpu_count || config->cpu_count > FP_MAX_CPUS ||
 	    config->target_fps < 15 || config->target_fps > 240 ||
-	    !config->probe_offset || (config->probe_offset & 3) ||
-	    config->probe_offset > S64_MAX ||
+	    (config->probe_offset && ((config->probe_offset & 3) ||
+	    config->probe_offset > S64_MAX)) ||
 	    !memchr(config->gpu_device, 0, sizeof(config->gpu_device)))
 		return -EINVAL;
 	for (i = 0; i < FP_MAX_RATES; i++) {
@@ -3018,7 +3125,7 @@ static int format_policy_status(char *status, size_t capacity, const struct sab_
 		scene_feedback_boottime() < source_deadline;
 	length = scnprintf(status, capacity,
 		"abi=%u\nconfigured=%u\nobserve=%u\nowner=%s\nforeground=%s\n"
-		"features=cpu,scene_pmu,game_frames,gpu,gpu_file_credentials,game_relations,fps_per_game,"
+		"features=cpu,scene_pmu,game_frames,game_frames_binder,gpu,gpu_file_credentials,game_relations,fps_per_game,"
 		"scene_table,scene_activity,scene_aux,fas_common_p,fas_tuning,fas_task_util,fas_util_limit_v1,"
 		"scene_feedback_safe_v1\n"
 		"game_pid=%d\nprobe=%u\ngeneration=%llu\napplied_generation=%llu\n"
@@ -3143,9 +3250,6 @@ static int __init frame_policy_init(void)
 {
 	int error;
 
-	consumer.handler = probe_entry;
-	consumer.ret_handler = probe_return;
-	consumer.filter = probe_filter;
 	init_irq_work(&scene_irq_work, scene_irq);
 	init_irq_work(&activity_control_irq, activity_control_irq_fn);
 	hrtimer_init(&scene_cap_timer, CLOCK_BOOTTIME, HRTIMER_MODE_ABS);
