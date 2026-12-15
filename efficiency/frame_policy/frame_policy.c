@@ -2629,19 +2629,17 @@ void frame_policy_task_event(struct task_struct *task)
 	if (!READ_ONCE(configured))
 		return;
 	if (READ_ONCE(game_active) && (READ_ONCE(task->flags) & PF_EXITING)) {
-		struct dma_fence *pending_fence = NULL;
-
 		spin_lock_irqsave(&frame_lock, flags);
 		for (i = 0; i < FP_CALLS; i++)
 			if (calls[i].tid == task_pid_nr(task) &&
 			    calls[i].start_time == task->start_boottime) {
-				pending_fence = calls[i].fence;
-				calls[i].fence = NULL;
 				calls[i].tid = 0;
+				calls[i].debug_id = 0;
+				calls[i].committed = false;
+				calls[i].has_layer_node = false;
 				break;
 			}
 		spin_unlock_irqrestore(&frame_lock, flags);
-		dma_fence_put(pending_fence);
 	}
 	if (!policy_wq || task != task->group_leader || !READ_ONCE(source_game))
 		return;
