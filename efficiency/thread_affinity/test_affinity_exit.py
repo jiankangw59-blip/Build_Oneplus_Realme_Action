@@ -95,6 +95,7 @@ static void hash_del(struct hlist_node *node)
 #define atomic_dec(counter) (--*(counter))
 #define cpumask_copy(dst, src) (*(dst) = *(src))
 #define cpumask_equal(a, b) ((a)->bits == (b)->bits)
+#define cpumask_empty(mask) ((mask)->bits == 0)
 #define cpumask_and(dst, a, b) ((dst)->bits = (a)->bits & (b)->bits)
 #define task_tgid_nr(task) ((task)->tgid)
 #define task_pid_nr(task) ((task)->tgid)
@@ -391,7 +392,7 @@ def main():
             + region(source, "static bool same_request(", "static bool process_name(")
             + region(source, "enum affinity_result", "static void release_game_samples(")
             + region(source, "static void apply_task(", "static int compare_game_sample(")
-            + region(source, "static void run_event(", "static void queue_event(")
+            + region(source, "static void run_event(", "static void reap_exiting_leases_locked(")
             + TESTS,
             encoding="utf-8",
         )
