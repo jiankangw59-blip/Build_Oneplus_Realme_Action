@@ -74,8 +74,7 @@ static void *kvmalloc_array(size_t count, size_t size, int flags)
 	return fail_allocations ? NULL : calloc(count, size);
 }
 static void kvfree(void *ptr) { free(ptr); }
-static void pr_debug(const char *fmt, ...) { (void)fmt; }
-static void pr_warn_ratelimited(const char *fmt, ...) { (void)fmt; warnings++; }
+static void pr_debug(const char *fmt, ...) { if (strstr(fmt, "failed")) warnings++; }
 """
 
 TESTS = r"""
