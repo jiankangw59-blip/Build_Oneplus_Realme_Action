@@ -249,7 +249,7 @@ static void test_true_errors(void)
 		apply(&task, NULL);
 		assert(failed == 1 && !exit_skipped && !changed);
 
-		assert(lease_count == 1);
+		assert(lease_count == 0 && task.refs == 1 && !find_lease(&task));
 		exit_event(&task);
 	}
 
