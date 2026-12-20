@@ -24,11 +24,39 @@ def load_module(path, name):
     return module
 
 
+def write_lf(path, text):
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+
+
+def load_boot_evidence(evidence):
+    boot_path = evidence / "boot-verification.json"
+    if boot_path.is_file():
+        boot = json.loads(boot_path.read_text())
+        if boot.get("verified") is not True:
+            raise ValueError("The source boot did not pass its pre-flash gate")
+        return {
+            "boot_sha256": boot["boot_sha256"],
+            "kernel_sha256": boot["kernel_sha256"],
+            "evidence_type": "boot-verification",
+        }
+    ak3_path = evidence / "ak3-provenance.json"
+    if ak3_path.is_file():
+        ak3 = json.loads(ak3_path.read_text())
+        kernel_sha = ak3.get("kernel_sha256", "")
+        if not re.fullmatch(r"[0-9a-f]{64}", kernel_sha):
+            raise ValueError("The source AK3 provenance is missing a valid kernel SHA256")
+        return {
+            "boot_sha256": kernel_sha,
+            "kernel_sha256": kernel_sha,
+            "evidence_type": "ak3-provenance",
+        }
+    raise ValueError("Missing boot-verification.json or ak3-provenance.json in evidence")
+
+
 def prepare(args):
     source, evidence = args.source.resolve(), args.evidence.resolve()
-    boot = json.loads((evidence / "boot-verification.json").read_text())
-    if boot.get("verified") is not True:
-        raise ValueError("The source boot did not pass its pre-flash gate")
+    boot = load_boot_evidence(evidence)
     commit = (evidence / "bakasu-commit.txt").read_text().strip()
     actual = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
     if not re.fullmatch(r"[0-9a-f]{40}", commit) or actual != commit:
@@ -79,7 +107,11 @@ def prepare(args):
         raise ValueError("Missing source workflow commit")
     assets_fix = load_module(Path(__file__).with_name("ksud_assets.py"), "ksud_assets_fix")
     client_sources = assets_fix.apply(source)
-    home_relative = "manager/app/src/main/java/org/bakasu/bakasu/ui/screen/main/HomePage.kt"
+    home_relative = (
+        "manager/mobile/src/main/java/org/bakasu/bakasu/ui/screen/main/HomePage.kt"
+        if (source / "manager/mobile/src/main/java/org/bakasu/bakasu/ui/screen/main/HomePage.kt").is_file()
+        else "manager/app/src/main/java/org/bakasu/bakasu/ui/screen/main/HomePage.kt"
+    )
     home = source / home_relative
     text = home.read_text(encoding="utf-8")
     marker = "                if (!uiState.systemStatus.isOfficialSignature) {"
@@ -93,73 +125,121 @@ def prepare(args):
         end += 1
     if "R.string.unofficial_version_notice" not in text[start:end]:
         raise ValueError("Expected notice is absent from the selected UI block")
-    home.write_text(text[:start] + text[end:].lstrip("\n"), encoding="utf-8", newline="\n")
+    write_lf(home, text[:start] + text[end:].lstrip("\n"))
     client_sources[home_relative] = home
-    manifest_relative = "manager/app/src/main/AndroidManifest.xml"
+    if (source / "manager/common/src/main/AndroidManifest.xml").is_file():
+        manifest_relative = "manager/common/src/main/AndroidManifest.xml"
+        manifest_removals = (
+            ('    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />\n',
+             "RECEIVE_BOOT_COMPLETED permission changed"),
+            ('\n        android:zygotePreloadName="org.bakasu.bakasu.magica.AppZygotePreload"',
+             "AppZygotePreload attribute changed"),
+            ('\n        <service\n'
+             '            android:name="org.bakasu.bakasu.magica.MagicaService"\n'
+             '            android:directBootAware="true"\n'
+             '            android:exported="false"\n'
+             '            android:isolatedProcess="true"\n'
+             '            android:useAppZygote="true" />\n',
+             "MagicaService manifest declaration changed"),
+            ('\n        <receiver\n'
+             '            android:name="org.bakasu.bakasu.magica.BootCompletedReceiver"\n'
+             '            android:directBootAware="true"\n'
+             '            android:enabled="false"\n'
+             '            android:exported="false">\n'
+             '            <intent-filter>\n'
+             '                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />\n'
+             '                <action android:name="android.intent.action.BOOT_COMPLETED" />\n'
+             '            </intent-filter>\n'
+             '            <intent-filter>\n'
+             '                <action android:name="org.bakasu.bakasu.magica.LAUNCH" />\n'
+             '            </intent-filter>\n'
+             '        </receiver>\n',
+             "BootCompletedReceiver manifest declaration changed"),
+        )
+    else:
+        manifest_relative = "manager/app/src/main/AndroidManifest.xml"
+        manifest_removals = (
+            ('    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />\n',
+             "RECEIVE_BOOT_COMPLETED permission changed"),
+            ('\n        android:zygotePreloadName="org.bakasu.bakasu.magica.AppZygotePreload"',
+             "AppZygotePreload attribute changed"),
+            ('\n        <service\n'
+             '            android:name=".magica.MagicaService"\n'
+             '            android:directBootAware="true"\n'
+             '            android:exported="false"\n'
+             '            android:isolatedProcess="true"\n'
+             '            android:useAppZygote="true" />\n',
+             "MagicaService manifest declaration changed"),
+            ('\n        <receiver\n'
+             '            android:name=".magica.BootCompletedReceiver"\n'
+             '            android:directBootAware="true"\n'
+             '            android:enabled="false"\n'
+             '            android:exported="false">\n'
+             '            <intent-filter>\n'
+             '                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />\n'
+             '                <action android:name="android.intent.action.BOOT_COMPLETED" />\n'
+             '            </intent-filter>\n'
+             '            <intent-filter>\n'
+             '                <action android:name="org.bakasu.bakasu.magica.LAUNCH" />\n'
+             '            </intent-filter>\n'
+             '        </receiver>\n',
+             "BootCompletedReceiver manifest declaration changed"),
+        )
     manifest_path = source / manifest_relative
     manifest_text = manifest_path.read_text(encoding="utf-8")
-    manifest_removals = (
-        ('    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />\n',
-         "RECEIVE_BOOT_COMPLETED permission changed"),
-        ('\n        android:zygotePreloadName="org.bakasu.bakasu.magica.AppZygotePreload"',
-         "AppZygotePreload attribute changed"),
-        ('\n        <service\n'
-         '            android:name=".magica.MagicaService"\n'
-         '            android:directBootAware="true"\n'
-         '            android:exported="false"\n'
-         '            android:isolatedProcess="true"\n'
-         '            android:useAppZygote="true" />\n',
-         "MagicaService manifest declaration changed"),
-        ('\n        <receiver\n'
-         '            android:name=".magica.BootCompletedReceiver"\n'
-         '            android:directBootAware="true"\n'
-         '            android:enabled="false"\n'
-         '            android:exported="false">\n'
-         '            <intent-filter>\n'
-         '                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />\n'
-         '                <action android:name="android.intent.action.BOOT_COMPLETED" />\n'
-         '            </intent-filter>\n'
-         '            <intent-filter>\n'
-         '                <action android:name="org.bakasu.bakasu.magica.LAUNCH" />\n'
-         '            </intent-filter>\n'
-         '        </receiver>\n',
-         "BootCompletedReceiver manifest declaration changed"),
-    )
     for target, error_message in manifest_removals:
         if manifest_text.count(target) != 1:
             raise ValueError(error_message)
         manifest_text = manifest_text.replace(target, "", 1)
-    manifest_path.write_text(manifest_text, encoding="utf-8", newline="\n")
+    write_lf(manifest_path, manifest_text)
     client_sources[manifest_relative] = manifest_path
-    settings_repo_relative = "manager/app/src/main/java/org/bakasu/bakasu/data/settings/SettingsPlatformRepository.kt"
+    if (source / "manager/common/src/main/java/org/bakasu/bakasu/data/settings/SettingsPlatformRepository.kt").is_file():
+        settings_repo_relative = "manager/common/src/main/java/org/bakasu/bakasu/data/settings/SettingsPlatformRepository.kt"
+        old_auto_jailbreak = (
+            "    private fun setAutoJailbreak(enabled: Boolean) {\n"
+            "        application.packageManager.setComponentEnabledSetting(\n"
+            "            ComponentName(application, BootCompletedReceiver::class.java),\n"
+            "            if (enabled) {\n"
+            "                PackageManager.COMPONENT_ENABLED_STATE_ENABLED\n"
+            "            } else {\n"
+            "                PackageManager.COMPONENT_ENABLED_STATE_DISABLED\n"
+            "            },\n"
+            "            PackageManager.DONT_KILL_APP,\n"
+            "        )\n"
+            "        settings.platform.update { it.copy(autoJailbreak = enabled) }\n"
+            "    }"
+        )
+        new_auto_jailbreak = (
+            "    private fun setAutoJailbreak(enabled: Boolean) {\n"
+            "        settings.platform.update { it.copy(autoJailbreak = false) }\n"
+            "    }"
+        )
+    else:
+        settings_repo_relative = "manager/app/src/main/java/org/bakasu/bakasu/data/settings/SettingsPlatformRepository.kt"
+        old_auto_jailbreak = (
+            "    private fun setAutoJailbreak(enabled: Boolean) {\n"
+            "        application.packageManager.setComponentEnabledSetting(\n"
+            "            ComponentName(application, BootCompletedReceiver::class.java),\n"
+            "            if (enabled) {\n"
+            "                PackageManager.COMPONENT_ENABLED_STATE_ENABLED\n"
+            "            } else {\n"
+            "                PackageManager.COMPONENT_ENABLED_STATE_DISABLED\n"
+            "            },\n"
+            "            PackageManager.DONT_KILL_APP,\n"
+            "        )\n"
+            '        settings.putBoolean("auto_jailbreak", enabled)\n'
+            "    }"
+        )
+        new_auto_jailbreak = (
+            "    private fun setAutoJailbreak(enabled: Boolean) {\n"
+            '        settings.putBoolean("auto_jailbreak", false)\n'
+            "    }"
+        )
     settings_repo = source / settings_repo_relative
     settings_text = settings_repo.read_text(encoding="utf-8")
-    old_auto_jailbreak = (
-        "    private fun setAutoJailbreak(enabled: Boolean) {\n"
-        "        application.packageManager.setComponentEnabledSetting(\n"
-        "            ComponentName(application, BootCompletedReceiver::class.java),\n"
-        "            if (enabled) {\n"
-        "                PackageManager.COMPONENT_ENABLED_STATE_ENABLED\n"
-        "            } else {\n"
-        "                PackageManager.COMPONENT_ENABLED_STATE_DISABLED\n"
-        "            },\n"
-        "            PackageManager.DONT_KILL_APP,\n"
-        "        )\n"
-        '        settings.putBoolean("auto_jailbreak", enabled)\n'
-        "    }"
-    )
     if settings_text.count(old_auto_jailbreak) != 1:
         raise ValueError("SettingsPlatformRepository.setAutoJailbreak changed")
-    new_auto_jailbreak = (
-        "    private fun setAutoJailbreak(enabled: Boolean) {\n"
-        '        settings.putBoolean("auto_jailbreak", false)\n'
-        "    }"
-    )
-    settings_repo.write_text(
-        settings_text.replace(old_auto_jailbreak, new_auto_jailbreak, 1),
-        encoding="utf-8",
-        newline="\n",
-    )
+    write_lf(settings_repo, settings_text.replace(old_auto_jailbreak, new_auto_jailbreak, 1))
     client_sources[settings_repo_relative] = settings_repo
     build_tag = "selinux-" + pair[:7] + "-links1-ui1-nomagica1"
     gradle = source / "manager/build.gradle.kts"
@@ -167,20 +247,20 @@ def prepare(args):
     old = 'extra["managerVersionName"] = getGitDescribe()'
     if text.count(old) != 1:
         raise ValueError("Manager version declaration changed")
-    gradle.write_text(text.replace(old, old + f' + "-{build_tag}"'), encoding="utf-8", newline="\n")
+    write_lf(gradle, text.replace(old, old + f' + "-{build_tag}"'))
     rust = source / "userspace/ksud/build.rs"
     text = rust.read_text(encoding="utf-8")
     old = 'println!("cargo:rustc-env=VERSION_NAME={name}");'
     if text.count(old) != 1:
         raise ValueError("ksud version declaration changed")
-    rust.write_text(text.replace(old, f'println!("cargo:rustc-env=VERSION_NAME={{}}-{build_tag}", name.trim());'),
-                    encoding="utf-8", newline="\n")
+    write_lf(rust, text.replace(old, f'println!("cargo:rustc-env=VERSION_NAME={{}}-{build_tag}", name.trim());'))
     manifest = {
         "kernel_run": args.kernel_run,
         "workflow_commit": pair,
         "bakasu_commit": commit,
         "boot_sha256": boot["boot_sha256"],
         "kernel_sha256": boot["kernel_sha256"],
+        "evidence_type": boot["evidence_type"],
         "source_hashes": reproduced,
         "package": package,
         "build_tag": build_tag,
@@ -196,11 +276,15 @@ def prepare(args):
             ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[2], text=True).strip(),
         "signing": "Applied after packaging; see manager-verification.json",
     }
-    assets = source / "manager/app/src/main/assets"
-    assets.mkdir(parents=True, exist_ok=True)
-    (assets / "paired-build.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    assets_dir = (
+        source / "manager/mobile/src/main/assets"
+        if (source / "manager/mobile/src/main").is_dir()
+        else source / "manager/app/src/main/assets"
+    )
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    write_lf(assets_dir / "paired-build.json", json.dumps(manifest, indent=2) + "\n")
     args.report.mkdir(parents=True, exist_ok=True)
-    (args.report / "paired-build.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    write_lf(args.report / "paired-build.json", json.dumps(manifest, indent=2) + "\n")
     diff = subprocess.check_output(["git", "-C", str(source), "diff", "--binary"])
     (args.report / "bakasu-paired.patch").write_bytes(diff)
     print(json.dumps(manifest, indent=2))
@@ -208,7 +292,12 @@ def prepare(args):
 
 def package(args):
     source = args.source.resolve()
-    apks = list((source / "manager/app/build/outputs/apk/release").glob("*-arm64-v8a-*.apk"))
+    apk_dir = (
+        source / "manager/mobile/build/outputs/apk/release"
+        if (source / "manager/mobile/build/outputs/apk/release").is_dir()
+        else source / "manager/app/build/outputs/apk/release"
+    )
+    apks = list(apk_dir.glob("*-arm64-v8a-*.apk"))
     if len(apks) != 1:
         raise ValueError(f"Expected one ARM64 manager APK, got {apks}")
     daemon = source / "userspace/ksud/target/aarch64-linux-android/release/ksud"
