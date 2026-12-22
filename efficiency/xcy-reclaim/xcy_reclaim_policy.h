@@ -10,6 +10,7 @@ int xcy_reclaim_policy_register(void (*scene_changed)(const struct xcy_reclaim_p
 void xcy_reclaim_policy_unregister(void);
 int xcy_reclaim_policy_get(struct xcy_reclaim_protection *protection, u64 *grace_ms,
 			  struct xcy_reclaim_policy **result);
+bool xcy_reclaim_policy_active(void);
 bool xcy_reclaim_policy_current(const struct xcy_reclaim_policy *policy);
 void xcy_reclaim_policy_put(struct xcy_reclaim_policy *policy);
 

@@ -3,14 +3,20 @@
 #include <linux/ktime.h>
 #include <linux/mm.h>
 
+#include "xcy_reclaim_policy.h"
 #include "xcy_reclaim_runtime.h"
 
-/* Opt13 uses a 3 s transport timeout. A timeout never authorizes a signal. */
-#define XCY_FRAMEWORK_REQUEST_MS 3000
+/* 5 s transport timeout aligned with audio TTL. A timeout never authorizes a signal. */
+#define XCY_FRAMEWORK_REQUEST_MS 5000
 
 static s64 xcy_now_ms(void)
 {
 	return ktime_to_ms(ktime_get_boottime());
+}
+
+static s64 xcy_awake_now_ms(void)
+{
+	return ktime_to_ms(ktime_get());
 }
 
 static xcy_system_pressure_level_t xcy_ram_pressure(void)
@@ -57,6 +63,12 @@ static void xcy_observe(struct xcy_reclaim_runtime *runtime)
 	mutex_lock(&runtime->lock);
 	if (!runtime->running)
 		goto out;
+	if (!xcy_reclaim_policy_active()) {
+		if (runtime->pending)
+			xcy_retire_pending(runtime, false);
+		cancel_delayed_work(&runtime->deadline);
+		goto out;
+	}
 	now = xcy_now_ms();
 	pressure = xcy_ram_pressure();
 	if (runtime->pending) {
@@ -64,7 +76,10 @@ static void xcy_observe(struct xcy_reclaim_runtime *runtime)
 			xcy_retire_pending(runtime, false);
 			xcy_system_reclaim_observe(&runtime->policy, pressure, now);
 		} else if (now >= runtime->expires_ms) {
-			xcy_retire_pending(runtime, true);
+			s64 awake_ms = xcy_awake_now_ms() - runtime->start_mono_ms;
+			bool real_timeout = awake_ms >= XCY_FRAMEWORK_REQUEST_MS;
+
+			xcy_retire_pending(runtime, real_timeout);
 			xcy_retry_later(runtime, now);
 		}
 		goto schedule;
@@ -76,6 +91,7 @@ static void xcy_observe(struct xcy_reclaim_runtime *runtime)
 			++runtime->sequence;
 		runtime->pending = runtime->sequence;
 		runtime->expires_ms = now + XCY_FRAMEWORK_REQUEST_MS;
+		runtime->start_mono_ms = xcy_awake_now_ms();
 		if (runtime->request_state(runtime->owner, runtime->pending, runtime->expires_ms)) {
 			runtime->pending = 0;
 			xcy_retry_later(runtime, now);
@@ -195,6 +211,7 @@ int xcy_reclaim_runtime_renew(struct xcy_reclaim_runtime *runtime, u64 request,
 	error = xcy_check_request(runtime, request, now);
 	if (!error) {
 		runtime->expires_ms = now + XCY_FRAMEWORK_REQUEST_MS;
+		runtime->start_mono_ms = xcy_awake_now_ms();
 		*expires_ms = runtime->expires_ms;
 		xcy_schedule_deadline(runtime, now);
 	}

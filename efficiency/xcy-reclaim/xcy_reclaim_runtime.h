@@ -26,6 +26,7 @@ struct xcy_reclaim_runtime {
 	u64 sequence;
 	u64 pending;
 	s64 expires_ms;
+	s64 start_mono_ms;
 	bool running;
 };
 

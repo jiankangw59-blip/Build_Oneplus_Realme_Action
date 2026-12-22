@@ -54,6 +54,7 @@ struct xcy_reclaim_policy {
 };
 
 static DEFINE_MUTEX(policy_lock);
+static atomic_t policy_active = ATOMIC_INIT(0);
 static const struct cred *policy_cred;
 static struct path policy_root;
 static u64 policy_generation;
@@ -497,6 +498,11 @@ unlock:
 	return error;
 }
 
+bool xcy_reclaim_policy_active(void)
+{
+	return atomic_read(&policy_active) != 0;
+}
+
 bool xcy_reclaim_policy_current(const struct xcy_reclaim_policy *policy)
 {
 	const struct cred *previous;
@@ -553,6 +559,7 @@ static ssize_t xcy_policy_write(struct file *file, const char __user *buffer,
 			allow_signals = enable;
 		}
 	}
+	atomic_set(&policy_active, policy_cred != NULL ? 1 : 0);
 	++policy_generation;
 	scene_changed(NULL);
 	mutex_unlock(&policy_lock);
@@ -560,6 +567,7 @@ static ssize_t xcy_policy_write(struct file *file, const char __user *buffer,
 		fsnotify_destroy_group(old_watch);
 	if ((enable || observe) && !error)
 		queue_work(system_freezable_power_efficient_wq, &scene_work);
+	xcy_reclaim_channel_policy_changed();
 	return error ? error : length;
 }
 

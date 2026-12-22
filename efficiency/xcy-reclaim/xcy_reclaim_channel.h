@@ -31,6 +31,7 @@ long xcy_reclaim_channel_open_fd(void);
 long xcy_reclaim_events_open_fd(void);
 bool xcy_reclaim_channel_connected(void);
 bool xcy_reclaim_events_connected(void);
+void xcy_reclaim_channel_policy_changed(void);
 struct xcy_reclaim_runtime *xcy_reclaim_channel_runtime(struct xcy_reclaim_channel *channel);
 int xcy_reclaim_channel_next(struct xcy_reclaim_channel *channel, u64 request, char operation,
 				const struct xcy_reclaim_member *members, size_t count);

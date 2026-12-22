@@ -9,6 +9,7 @@ boot=$(cat /proc/sys/kernel/random/boot_id)
 enrolled() {
     [ -x "$state/bind_traffic" ] && "$state/bind_traffic" probe >/dev/null 2>&1 &&
     [ -f "$state/active-kernel" ] && [ ! -L "$state/active-kernel" ] || return 1
+    grep -Fqx '*' "$state/active-kernel" && return 0
     notes=$(sha256sum /sys/kernel/notes) || return 1
     grep -Fqx "${notes%% *}" "$state/active-kernel"
 }

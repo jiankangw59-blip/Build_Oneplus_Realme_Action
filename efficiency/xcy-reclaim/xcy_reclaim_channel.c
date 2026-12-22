@@ -36,6 +36,8 @@ struct xcy_reclaim_channel {
 
 static const struct xcy_reclaim_channel_ops *channel_ops;
 static atomic_t channel_open = ATOMIC_INIT(0);
+static DEFINE_SPINLOCK(active_channel_lock);
+static struct xcy_reclaim_channel *active_channel;
 static atomic_t notice_open_count = ATOMIC_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(notice_wait);
 static DEFINE_SPINLOCK(notice_lock);
@@ -179,6 +181,16 @@ bool xcy_reclaim_events_connected(void)
 	return atomic_read(&notice_open_count) > 0;
 }
 
+void xcy_reclaim_channel_policy_changed(void)
+{
+	unsigned long irq;
+
+	spin_lock_irqsave(&active_channel_lock, irq);
+	if (active_channel)
+		xcy_reclaim_runtime_notify(&active_channel->runtime);
+	spin_unlock_irqrestore(&active_channel_lock, irq);
+}
+
 static bool xcy_authorize_channel_caller(bool *is_root, u32 *secid)
 {
 	*is_root = false;
@@ -246,6 +258,14 @@ long xcy_reclaim_channel_open_fd(void)
 		put_unused_fd(fd);
 		goto close;
 	}
+	{
+		unsigned long irq;
+
+		spin_lock_irqsave(&active_channel_lock, irq);
+		active_channel = channel;
+		spin_unlock_irqrestore(&active_channel_lock, irq);
+		xcy_reclaim_runtime_notify(&channel->runtime);
+	}
 	fd_install(fd, file);
 	return fd;
 close:
@@ -262,9 +282,14 @@ unclaim:
 static int xcy_channel_release(struct inode *inode, struct file *file)
 {
 	struct xcy_reclaim_channel *channel = file->private_data;
+	unsigned long irq;
 
 	if (!channel)
 		return 0;
+	spin_lock_irqsave(&active_channel_lock, irq);
+	if (active_channel == channel)
+		active_channel = NULL;
+	spin_unlock_irqrestore(&active_channel_lock, irq);
 	xcy_reclaim_runtime_stop(&channel->runtime);
 	cancel_work_sync(&channel->retire_work);
 	xcy_reclaim_mailbox_close(&channel->mailbox);
