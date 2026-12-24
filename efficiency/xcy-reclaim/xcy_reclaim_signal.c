@@ -136,7 +136,7 @@ static enum xcy_reclaim_outcome xcy_send_signals(void *data, u64 expires_ms)
 	struct xcy_signal_round *round = data;
 	s64 total = totalram_pages(), available = si_mem_available();
 	u64 urgent_above = (u64)(xcy_system_ram_reserve(total) - xcy_reclaim_urgent_reserve(total)) << (PAGE_SHIFT - 10);
-	u64 needed = (u64)xcy_system_ram_deficit(total, available) << (PAGE_SHIFT - 10);
+	u64 needed = xcy_reclaim_live_needed_kb(total, available);
 	enum xcy_reclaim_outcome outcome = XCY_RECLAIM_NO_CANDIDATE;
 	size_t i;
 

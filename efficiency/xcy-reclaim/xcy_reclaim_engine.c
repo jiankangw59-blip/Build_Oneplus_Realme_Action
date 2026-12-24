@@ -146,7 +146,7 @@ static int xcy_pss_reply(struct xcy_reclaim_channel *channel, struct xcy_engine_
 	if (departed)
 		xcy_reclaim_notify(XCY_RECLAIM_NOTICE_IDENTITY, 'P');
 	total = totalram_pages();
-	needed = (u64)xcy_system_ram_deficit(total, si_mem_available()) << (PAGE_SHIFT - 10);
+	needed = xcy_reclaim_live_needed_kb(total, si_mem_available());
 	urgent_above = (u64)(xcy_system_ram_reserve(total) - xcy_reclaim_urgent_reserve(total)) << (PAGE_SHIFT - 10);
 	error = xcy_reclaim_plan_pick(&round->plan, &round->initial, snapshot, xcy_now(),
 				      xcy_age, NULL, needed, urgent_above, &round->batch);

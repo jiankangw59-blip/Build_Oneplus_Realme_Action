@@ -61,6 +61,12 @@ static bool xcy_scene_uint(const char *value, uint64_t *out)
 	return xcy_memory_uint(token, out);
 }
 
+static bool xcy_scene_source_valid(const char *source)
+{
+	return !strcmp(source, "scene_accessibility") ||
+		!strcmp(source, "task_stack_native");
+}
+
 /* The pointers in the frame refer to the mutable, NUL-terminated file copy.
  * Ownership of that allocation transfers only when parsing succeeds. */
 int xcy_reclaim_scene_parse(char *data, uint64_t wall_now_sec, uint64_t fallback_sec,
@@ -114,7 +120,7 @@ int xcy_reclaim_scene_parse(char *data, uint64_t wall_now_sec, uint64_t fallback
 		return -EINVAL;
 	if (!observed)
 		observed = fallback_sec;
-	if (strcmp(value[XCY_SCENE_SOURCE], "scene_accessibility") ||
+	if (!xcy_scene_source_valid(value[XCY_SCENE_SOURCE]) ||
 	    unmapped || !observed || wall_now_sec < observed ||
 	    wall_now_sec - observed > maximum_age / 1000U)
 		return -ESTALE;

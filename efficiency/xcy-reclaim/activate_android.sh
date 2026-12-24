@@ -25,7 +25,8 @@ framework_ready() {
     [ "$(getprop sys.user.0.ce_available)" = true ] &&
     [ -f "$scene" ] && [ ! -L "$scene" ] &&
     grep -Fqx 'version=1' "$scene" &&
-    grep -Fqx 'source=scene_accessibility' "$scene" || return 1
+    (grep -Fqx 'source=scene_accessibility' "$scene" ||
+     grep -Fqx 'source=task_stack_native' "$scene") || return 1
     if status=$("$state/bind_traffic" status 2>/dev/null); then
         printf '%s\n' "$status" | grep -Fqx 'publisher_connected=1' &&
         printf '%s\n' "$status" | grep -Fqx 'events_connected=1'

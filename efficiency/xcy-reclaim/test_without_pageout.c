@@ -16,6 +16,16 @@ int main(void)
 	assert(stress == XCY_SYSTEM_PRESSURE_STRESS);
 	assert(critical == XCY_SYSTEM_PRESSURE_CRITICAL);
 	assert(healthy == XCY_SYSTEM_PRESSURE_HEALTHY);
+	assert(xcy_system_pressure_classify_with_swap(10000, 3000, 10000, 500, 1000) ==
+	       XCY_SYSTEM_PRESSURE_HEALTHY);
+	assert(xcy_system_pressure_classify_with_swap(10000, 2200, 10000, 500, 1000) ==
+	       XCY_SYSTEM_PRESSURE_STRESS);
+	assert(xcy_system_pressure_classify_with_swap(10000, 2199, 10000, 1500, 1000) ==
+	       XCY_SYSTEM_PRESSURE_STRESS);
+	assert(xcy_system_pressure_classify_with_swap(10000, 2199, 10000, 1499, 1000) ==
+	       XCY_SYSTEM_PRESSURE_CRITICAL);
+	assert(xcy_system_pressure_classify_with_swap(10000, 2199, 999, 0, 1000) ==
+	       XCY_SYSTEM_PRESSURE_STRESS);
 	assert(xcy_system_ram_deficit(10001, 1200) == 1);
 	assert(xcy_system_ram_deficit(10001, 1201) == 0);
 	assert(xcy_system_ram_deficit(10000, 900) == 300);

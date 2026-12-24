@@ -99,6 +99,37 @@ static inline xcy_system_pressure_level_t xcy_system_ram_pressure_classify(
     return XCY_SYSTEM_PRESSURE_HEALTHY;
 }
 
+/* Swap/ZRAM congestion guard: when swap is >= 85% full (free < 15%) and RAM
+ * available is below 22%, promote STRESS to CRITICAL for a gentle single-app
+ * relief round before ZRAM saturation starves file cache. */
+static inline int xcy_system_swap_congested(xcy_reclaim_s64 total_ram,
+                                            xcy_reclaim_s64 available_ram,
+                                            xcy_reclaim_s64 total_swap,
+                                            xcy_reclaim_s64 free_swap,
+                                            xcy_reclaim_s64 min_swap) {
+    xcy_reclaim_s64 swap_reserve, ram_ceiling;
+    if (total_ram <= 0 || available_ram < 0 || available_ram > total_ram ||
+        total_swap <= 0 || total_swap < min_swap ||
+        free_swap < 0 || free_swap > total_swap)
+        return 0;
+    swap_reserve = (total_swap / 100) * 15 + ((total_swap % 100) * 15 + 99) / 100;
+    ram_ceiling = (total_ram / 100) * 22 + ((total_ram % 100) * 22 + 99) / 100;
+    return free_swap < swap_reserve && available_ram < ram_ceiling;
+}
+
+static inline xcy_system_pressure_level_t xcy_system_pressure_classify_with_swap(
+        xcy_reclaim_s64 total_ram, xcy_reclaim_s64 available_ram,
+        xcy_reclaim_s64 total_swap, xcy_reclaim_s64 free_swap,
+        xcy_reclaim_s64 min_swap) {
+    xcy_system_pressure_level_t level =
+        xcy_system_ram_pressure_classify(total_ram, available_ram);
+    if (level == XCY_SYSTEM_PRESSURE_STRESS &&
+        xcy_system_swap_congested(total_ram, available_ram, total_swap,
+                                  free_swap, min_swap))
+        return XCY_SYSTEM_PRESSURE_CRITICAL;
+    return level;
+}
+
 /* floor((MemTotal - MemAvailable) * 10000 / MemTotal), or -1 for invalid
  * RAM inputs. This report-only helper does not depend on PSI or swap.
  * A bounded integer search avoids a potentially overflowing scaled product

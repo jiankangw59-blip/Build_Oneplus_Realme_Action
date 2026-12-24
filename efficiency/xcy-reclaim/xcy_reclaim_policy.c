@@ -59,6 +59,7 @@ static const struct cred *policy_cred;
 static struct path policy_root;
 static u64 policy_generation;
 static bool allow_signals;
+static bool scene_ready;
 static struct fsnotify_group *scene_watch;
 static void (*scene_changed)(const struct xcy_reclaim_protection_frame *frame);
 
@@ -319,8 +320,12 @@ static int xcy_read_scene(struct xcy_policy_file *input, u64 max_age,
 		return -EACCES;
 	input->path = XCY_SCENE_DIR "/" XCY_SCENE_NAME;
 	error = xcy_safe_dir(XCY_SCENE_DIR, uid, 0);
-	if (!error)
-		error = xcy_read_policy_file(input, 32768, uid, false, 0077);
+	if (!error) {
+		/* Forbid group/world writes while allowing 0644 from WinStateDaemon (Scene UID or root). */
+		error = xcy_read_policy_file(input, 32768, uid, false, 0022);
+		if (error == -EACCES)
+			error = xcy_read_policy_file(input, 32768, GLOBAL_ROOT_UID, false, 0022);
+	}
 	if (!error)
 		error = xcy_reclaim_scene_parse(input->data, ktime_get_real_seconds(),
 						input->stamp.mtime.tv_sec, ktime_to_ms(ktime_get_boottime()),
@@ -343,6 +348,7 @@ static void xcy_refresh_scene(struct work_struct *work)
 		ready = !xcy_read_scene(&input, XCY_SCENE_AGE_MS, &frame) && xcy_file_current(&input);
 		revert_creds(previous);
 	}
+	scene_ready = ready;
 	scene_changed(ready ? &frame : NULL);
 	mutex_unlock(&policy_lock);
 	xcy_reclaim_protection_free(&frame);
@@ -485,6 +491,7 @@ int xcy_reclaim_policy_get(struct xcy_reclaim_protection *protection, u64 *grace
 	revert_creds(previous);
 	if (!error) {
 		policy->scene.view.current_game = protection->current_game;
+		scene_ready = true;
 		scene_changed(&policy->scene);
 		protection->visible = policy->scene.view.visible;
 		protection->active = policy->scene.view.active;
@@ -560,6 +567,7 @@ static ssize_t xcy_policy_write(struct file *file, const char __user *buffer,
 		}
 	}
 	atomic_set(&policy_active, policy_cred != NULL ? 1 : 0);
+	scene_ready = false;
 	++policy_generation;
 	scene_changed(NULL);
 	mutex_unlock(&policy_lock);
@@ -586,21 +594,23 @@ static long xcy_policy_ioctl(struct file *file, unsigned int command, unsigned l
 static ssize_t xcy_policy_read(struct file *file, char __user *buffer,
 			       size_t length, loff_t *pos)
 {
-	char status[128];
+	char status[160];
 	int len;
-	bool signals;
+	bool signals, ready;
 
 	if (!uid_eq(current_euid(), GLOBAL_ROOT_UID) || current_user_ns() != &init_user_ns ||
 	    !capable(CAP_SYS_ADMIN))
 		return -EACCES;
 	mutex_lock(&policy_lock);
 	signals = allow_signals;
+	ready = scene_ready;
 	mutex_unlock(&policy_lock);
 	len = scnprintf(status, sizeof(status),
-			"publisher_connected=%d\nevents_connected=%d\nallow_signals=%d\n",
+			"publisher_connected=%d\nevents_connected=%d\nallow_signals=%d\nscene_ready=%d\n",
 			xcy_reclaim_channel_connected() ? 1 : 0,
 			xcy_reclaim_events_connected() ? 1 : 0,
-			signals ? 1 : 0);
+			signals ? 1 : 0,
+			ready ? 1 : 0);
 	return simple_read_from_buffer(buffer, length, pos, status, len);
 }
 

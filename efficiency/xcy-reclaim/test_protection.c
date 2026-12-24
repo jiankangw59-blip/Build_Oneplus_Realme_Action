@@ -92,6 +92,23 @@ static void test_scene(void)
 	assert(!strcmp(frame.view.visible.values[2], "org.example.small"));
 	xcy_reclaim_protection_free(&frame);
 
+	{
+		static const char native_export[] =
+			"version=1\nsource=task_stack_native\ntime_sec=1200\n"
+			"scene_foreground_pkg=org.example.active\nfocused_pkg=org.example.active\n"
+			"active_pkg=org.example.active\nvisible_pkgs=org.example.active\n"
+			"mapped_shell_pkgs=\nwindowed_pkgs=\nsmall_window_pkgs=\n"
+			"scene_analyzed_small_window_pkgs=\nscene_include_system_small_window_pkgs=\n"
+			"unmapped_shell_count=0\n";
+		char *native_data = xcy_snapshot_calloc(sizeof(native_export), 1);
+
+		assert(native_data);
+		memcpy(native_data, native_export, sizeof(native_export));
+		assert(!xcy_reclaim_scene_parse(native_data, 1201, 0, 10080, 180000, &frame));
+		assert(frame.view.visible.count == 1 && frame.view.active.count == 1);
+		xcy_reclaim_protection_free(&frame);
+	}
+
 	for (i = 0; i < sizeof(scene_export) - 1; ++i) {
 		memcpy(malformed, scene_export, i);
 		malformed[i] = '\0';

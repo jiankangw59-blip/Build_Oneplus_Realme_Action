@@ -2,12 +2,14 @@
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
 #include <linux/mm.h>
+#include <linux/swap.h>
 
 #include "xcy_reclaim_policy.h"
 #include "xcy_reclaim_runtime.h"
 
 /* 5 s transport timeout aligned with audio TTL. A timeout never authorizes a signal. */
 #define XCY_FRAMEWORK_REQUEST_MS 5000
+#define XCY_RECLAIM_MIN_SWAP_PAGES ((s64)(512UL << (20 - PAGE_SHIFT)))
 
 static s64 xcy_now_ms(void)
 {
@@ -21,7 +23,28 @@ static s64 xcy_awake_now_ms(void)
 
 static xcy_system_pressure_level_t xcy_ram_pressure(void)
 {
-	return xcy_system_ram_pressure_classify(totalram_pages(), si_mem_available());
+	struct sysinfo si;
+
+	si_swapinfo(&si);
+	return xcy_system_pressure_classify_with_swap(totalram_pages(), si_mem_available(),
+						      (s64)si.totalswap, (s64)si.freeswap,
+						      XCY_RECLAIM_MIN_SWAP_PAGES);
+}
+
+u64 xcy_reclaim_live_needed_kb(s64 total, s64 available)
+{
+	u64 needed = (u64)xcy_system_ram_deficit(total, available) << (PAGE_SHIFT - 10);
+
+	if (!needed) {
+		struct sysinfo si;
+
+		si_swapinfo(&si);
+		if (xcy_system_swap_congested(total, available,
+					      (s64)si.totalswap, (s64)si.freeswap,
+					      XCY_RECLAIM_MIN_SWAP_PAGES))
+			needed = 1; /* Gentle single-package relief when ZRAM is >= 85% full. */
+	}
+	return needed;
 }
 
 static void xcy_schedule_deadline(struct xcy_reclaim_runtime *runtime, s64 now)

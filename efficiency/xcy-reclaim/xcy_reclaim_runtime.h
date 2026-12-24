@@ -44,5 +44,6 @@ int xcy_reclaim_runtime_renew(struct xcy_reclaim_runtime *runtime, u64 request,
 			      s64 *expires_ms);
 int xcy_reclaim_runtime_act(struct xcy_reclaim_runtime *runtime, u64 request,
 			     enum xcy_reclaim_outcome (*act)(void *context, u64 expires_ms), void *context);
+u64 xcy_reclaim_live_needed_kb(s64 total, s64 available);
 
 #endif
