@@ -1072,6 +1072,17 @@ jobs:
           kernel_workspace/common/scripts/config \
             --file kernel_workspace/common/arch/arm64/configs/gki_defconfig \
             --disable KSU_SUSFS_PRIORITY_UID_FILTER
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("kernel_workspace/KernelSU/kernel/manager/throne_tracker.c")
+          if p.is_file():
+              text = p.read_text(encoding="utf-8")
+              old = "#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER\n#include <linux/susfs.h>\n#endif\n"
+              new = "#if defined(CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER) || defined(CONFIG_KSU_SUSFS_SUS_PATH)\n#include <linux/susfs.h>\n#endif\n"
+              if old in text:
+                  p.write_text(text.replace(old, new, 1), encoding="utf-8", newline="\n")
+          PY
 
       - name: 🔧 Set Kernel name (设置内核名称)
         run: |
