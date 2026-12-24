@@ -151,7 +151,17 @@ class UidScopeInstallTest(unittest.TestCase):
             self.assertEqual(sys_text.count("uid_scope_try_prctl("), 1)
             self.assertEqual(sys_text.count("zfb_try_prctl("), 1)
             self.assertEqual(sys_text.count("uid_scope_is_hidden(cred->uid, uid)"), 2)
+            self.assertEqual(sys_text.count(uid_scope_installer.SYS_FIND_USER_HOOK), 2)
             self.assertEqual(ioprio_text.count("uid_scope_is_hidden(current_uid(), uid)"), 2)
+            self.assertEqual(ioprio_text.count(uid_scope_installer.IOPRIO_USER_HOOK), 2)
+            self.assertLess(
+                sys_text.index("user = find_user(uid);"),
+                sys_text.index("uid_scope_is_hidden(cred->uid, uid)"),
+            )
+            self.assertLess(
+                ioprio_text.index("if (!user)\n\t\t\t\tbreak;\n"),
+                ioprio_text.index("uid_scope_is_hidden(current_uid(), uid)"),
+            )
             self.assertIn("obj-y += uid_scope_core.o", kbuild_text)
             self.assertIn("obj-y += zfb_core.o", kbuild_text)
             self.assertTrue((kernel / "include" / "linux" / "uid_scope.h").is_file())

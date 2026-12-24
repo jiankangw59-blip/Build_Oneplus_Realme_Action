@@ -24,22 +24,26 @@ SYS_FIND_USER_SEAM = (
     "\t\t\t\tgoto out_unlock;\t/* No processes for this user */\n"
 )
 SYS_FIND_USER_HOOK = (
-    "\t\t\tif (uid_scope_is_hidden(cred->uid, uid))\n"
-    "\t\t\t\tgoto out_unlock;\n"
     "\t\t\tuser = find_user(uid);\n"
     "\t\t\tif (!user)\n"
     "\t\t\t\tgoto out_unlock;\t/* No processes for this user */\n"
+    "\t\t\tif (uid_scope_is_hidden(cred->uid, uid)) {\n"
+    "\t\t\t\tfree_uid(user);\n"
+    "\t\t\t\tgoto out_unlock;\n"
+    "\t\t\t}\n"
 )
 
 IOPRIO_INCLUDE_ANCHOR = "#include <linux/cred.h>\n"
 IOPRIO_INCLUDE_LINE = "#include <linux/uid_scope.h>\n"
 
-IOPRIO_USER_SEAM = "\t\t\tif (!who)\n\t\t\t\tuser = current_user();\n"
+IOPRIO_USER_SEAM = "\t\t\tif (!user)\n\t\t\t\tbreak;\n"
 IOPRIO_USER_HOOK = (
-    "\t\t\tif (who && uid_scope_is_hidden(current_uid(), uid))\n"
+    "\t\t\tif (!user)\n"
     "\t\t\t\tbreak;\n"
-    "\t\t\tif (!who)\n"
-    "\t\t\t\tuser = current_user();\n"
+    "\t\t\tif (who && uid_scope_is_hidden(current_uid(), uid)) {\n"
+    "\t\t\t\tfree_uid(user);\n"
+    "\t\t\t\tbreak;\n"
+    "\t\t\t}\n"
 )
 
 KBUILD_LINE = "obj-y += uid_scope_core.o"
@@ -67,9 +71,9 @@ def install(kernel: Path) -> None:
     markers = {
         SYS_INCLUDE_LINE in sys_text,
         "uid_scope_try_prctl(" in sys_text,
-        sys_text.count("uid_scope_is_hidden(cred->uid, uid)") == 2,
+        sys_text.count(SYS_FIND_USER_HOOK) == 2,
         IOPRIO_INCLUDE_LINE in ioprio_text,
-        ioprio_text.count("uid_scope_is_hidden(current_uid(), uid)") == 2,
+        ioprio_text.count(IOPRIO_USER_HOOK) == 2,
         KBUILD_LINE in kbuild_text,
     }
     if len(markers) != 1:
