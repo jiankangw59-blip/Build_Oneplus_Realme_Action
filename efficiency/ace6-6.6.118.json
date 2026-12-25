@@ -25,8 +25,8 @@
     },
     "patches/kcompressd-6.6.89.patch": {
       "file": "patches/kcompressd-6.6.118.patch",
-      "sha256": "cec332852d5f006ab5176d1d9b50aa01043e5ef9ed64d32d7e0285c8df9ebfee",
-      "adaptation": "Event-driven in-batch pipelined kcompressd with batch-end join, 8-page adaptive threshold, TASK_IDLE non-freezable worker, and zero pg_data_t KMI touch."
+      "sha256": "a51fe47f5e15dfa75ffdad2a22a509716f61791f787310b204c5a9bd8ee39405",
+      "adaptation": "Event-driven in-batch pipelined kcompressd with batch-end join, 8-page adaptive threshold, 0->1 wakeup coalescing, process-context lock, TASK_IDLE worker, and zero pg_data_t KMI touch."
     },
     "patches/le9uo-6.6.89.patch": {
       "file": "patches/le9uo-6.6.118.patch",

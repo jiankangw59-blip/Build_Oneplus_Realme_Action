@@ -961,19 +961,20 @@ static bool enqueue_fas_frame(struct fp_fas_event event)
 	return false;
 }
 
-/* The fence reference is consumed on every path. */
-static __maybe_unused void record_game_frame(u64 surface, u64 epoch, u64 entered_ns, u64 now,
-					     struct dma_fence *fence, bool gpu_ready_now)
+/* frame_lock held. Outputs whether to watch GPU fence and whether to queue frame_work. */
+static __maybe_unused void record_game_frame_locked(u64 surface, u64 epoch, u64 now,
+						    u64 *rate_epoch_out, bool *use_fence_out,
+						    bool *schedule_out)
 {
-	u64 rate_epoch = 0, interval_ns = 0;
-	unsigned long flags;
+	u64 interval_ns = 0;
 	unsigned int i, selected = FP_STREAMS, old_selected, fps;
-	bool schedule = false, use_fence = false;
 
-	spin_lock_irqsave(&frame_lock, flags);
+	*rate_epoch_out = 0;
+	*use_fence_out = false;
+	*schedule_out = false;
 	if (!surface || !game_active || epoch != generation ||
 	    applied_generation != generation || current->mm != target_mm)
-		goto out;
+		return;
 	frames_seen++;
 	if (last_frame_ns && now - last_frame_ns >= FP_INACTIVITY_NS)
 		reset_frame_history();
@@ -1000,7 +1001,7 @@ static __maybe_unused void record_game_frame(u64 surface, u64 epoch, u64 entered
 	}
 	if (selected == FP_STREAMS) {
 		frame_errors++;
-		goto out;
+		return;
 	}
 	old_selected = selected_stream;
 	streams[selected].surface = surface;
@@ -1025,7 +1026,7 @@ static __maybe_unused void record_game_frame(u64 surface, u64 epoch, u64 entered
 	}
 	streams[selected].previous_ns = now;
 	if (selected != selected_stream)
-		goto out;
+		return;
 	fps = streams[selected].rate.target;
 	if (old_selected != selected_stream || active_fps != fps) {
 		active_fps = fps;
@@ -1048,20 +1049,26 @@ static __maybe_unused void record_game_frame(u64 surface, u64 epoch, u64 entered
 		};
 
 		if (!enqueue_fas_frame(event))
-			schedule = true;
+			*schedule_out = true;
 	}
-	rate_epoch = rate_generation;
+	*rate_epoch_out = rate_generation;
 	render_cpu = raw_smp_processor_id();
-	use_fence = true;
+	*use_fence_out = true;
 	last_frame_ns = now;
 	floor_level = streams[selected].control.level;
 	frames_used++;
 	if (now - last_work_ns >= FP_FRAME_WORK_NS) {
 		last_work_ns = now;
-		schedule = true;
+		*schedule_out = true;
 	}
-out:
-	spin_unlock_irqrestore(&frame_lock, flags);
+}
+
+/* The fence reference is consumed on every path. */
+static __maybe_unused void record_game_frame_finish(u64 epoch, u64 rate_epoch,
+						    u64 entered_ns, struct dma_fence *fence,
+						    bool gpu_ready_now, bool use_fence,
+						    bool schedule)
+{
 	if (use_fence)
 		watch_gpu(fence, epoch, rate_epoch, entered_ns, gpu_ready_now);
 	else
@@ -1089,8 +1096,8 @@ static void fp_binder_transaction(void *data, bool reply,
 	unsigned int i;
 	pid_t tid;
 	u64 entered_ns;
-	u64 prev_surface = 0, prev_epoch = 0, prev_entered_ns = 0;
-	bool commit_nofence = false;
+	u64 prev_surface = 0, prev_epoch = 0, prev_entered_ns = 0, rate_epoch = 0;
+	bool commit_nofence = false, use_fence = false, schedule = false;
 
 	if (reply || !t || current->mm != READ_ONCE(target_mm))
 		return;
@@ -1140,11 +1147,14 @@ static void fp_binder_transaction(void *data, bool reply,
 		.has_layer_node = false,
 		.committed = false,
 	};
+	if (commit_nofence)
+		record_game_frame_locked(prev_surface, prev_epoch, entered_ns,
+					 &rate_epoch, &use_fence, &schedule);
 out:
 	spin_unlock_irqrestore(&frame_lock, flags);
 	if (commit_nofence)
-		record_game_frame(prev_surface, prev_epoch, prev_entered_ns,
-				  entered_ns, NULL, true);
+		record_game_frame_finish(prev_epoch, rate_epoch, prev_entered_ns,
+					 NULL, true, use_fence, schedule);
 }
 
 static void fp_binder_ref_to_node(void *data, struct binder_transaction *t,
@@ -1184,11 +1194,11 @@ static void fp_binder_fd_send(void *data, struct binder_transaction *t,
 			      int fd, size_t offset)
 {
 	struct dma_fence *fence;
-	u64 surface = 0, epoch = 0, entered_ns = 0, now;
+	u64 surface = 0, epoch = 0, entered_ns = 0, rate_epoch = 0, now;
 	unsigned long flags;
 	unsigned int i;
 	pid_t tid;
-	bool matched = false;
+	bool matched = false, use_fence = false, schedule = false;
 
 	if (!t || fd < 0 || current->mm != READ_ONCE(target_mm))
 		return;
@@ -1229,12 +1239,12 @@ static void fp_binder_fd_send(void *data, struct binder_transaction *t,
 			}
 		}
 	}
+	if (matched && surface)
+		record_game_frame_locked(surface, epoch, now,
+					 &rate_epoch, &use_fence, &schedule);
 	spin_unlock_irqrestore(&frame_lock, flags);
-	if (!matched || !surface) {
-		dma_fence_put(fence);
-		return;
-	}
-	record_game_frame(surface, epoch, entered_ns, now, fence, false);
+	record_game_frame_finish(epoch, rate_epoch, entered_ns, fence,
+				 false, use_fence, schedule);
 }
 
 static int register_game_frame_hooks(void)

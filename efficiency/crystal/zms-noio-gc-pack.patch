@@ -145,3 +145,15 @@ diff --git a/drivers/crystalfrostwork/crystal_hybridswap/zms.c b/drivers/crystal
  	if (!zms_block_data_load(block))
  		goto err_block;
  
+diff --git a/drivers/crystalfrostwork/crystal_hybridswap/sddc/crystal_sddc.c b/drivers/crystalfrostwork/crystal_hybridswap/sddc/crystal_sddc.c
+--- a/drivers/crystalfrostwork/crystal_hybridswap/sddc/crystal_sddc.c
++++ b/drivers/crystalfrostwork/crystal_hybridswap/sddc/crystal_sddc.c
+@@ -2631,7 +2631,7 @@
+ 	if (!sddc->workqueue)
+ 		goto fail;
+ 	sddc->free_workqueue = alloc_workqueue("%s-sddc-free",
+-			WQ_MEM_RECLAIM | WQ_UNBOUND | WQ_HIGHPRI, 0,
++			WQ_MEM_RECLAIM | WQ_UNBOUND, 0,
+ 			zram->disk->disk_name);
+ 	if (!sddc->free_workqueue)
+ 		goto fail;

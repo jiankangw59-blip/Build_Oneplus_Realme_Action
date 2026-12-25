@@ -6,6 +6,7 @@
 #include <linux/fs.h>
 #include <linux/fs_struct.h>
 #include <linux/fsnotify_backend.h>
+#include <linux/kref.h>
 #include <linux/ktime.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
@@ -39,6 +40,8 @@ enum xcy_policy_input {
 	XCY_CONFIG, XCY_NORMAL, XCY_FULL, XCY_EXACT, XCY_GAME, XCY_SYNC, XCY_SCENE, XCY_INPUTS,
 };
 
+#define XCY_STATIC_INPUTS 4U
+
 struct xcy_policy_file {
 	const char *path;
 	struct kstat stamp;
@@ -47,7 +50,18 @@ struct xcy_policy_file {
 	bool missing;
 };
 
+struct xcy_static_policy {
+	struct kref ref;
+	struct xcy_policy_file files[XCY_STATIC_INPUTS];
+	struct xcy_reclaim_names lists[3];
+	const char *game_path;
+	u64 grace_ms;
+	u64 scene_valid_ms;
+	u64 authority;
+};
+
 struct xcy_reclaim_policy {
+	struct xcy_static_policy *static_part;
 	struct xcy_policy_file files[XCY_INPUTS];
 	struct xcy_reclaim_protection_frame scene;
 	u64 authority;
@@ -59,6 +73,7 @@ static atomic_t last_policy_err = ATOMIC_INIT(0);
 static atomic64_t kills_total = ATOMIC64_INIT(0);
 static const struct cred *policy_cred;
 static struct path policy_root;
+static struct xcy_static_policy *cached_static;
 static u64 policy_generation;
 static bool allow_signals;
 static bool scene_ready;
@@ -164,9 +179,9 @@ static bool xcy_config_path(const char *value)
 	return *name && strcmp(name, ".") && strcmp(name, "..") && !strchr(name, '/');
 }
 
-static int xcy_configure(struct xcy_reclaim_policy *policy, u64 *grace_ms, u64 *scene_valid_ms)
+static int xcy_configure_static(struct xcy_static_policy *sp)
 {
-	struct xcy_policy_file *files = policy->files;
+	struct xcy_policy_file *files = sp->files;
 	const char *const paths[] = {
 		"whitelist_file", "full_whitelist_file", "exact_whitelist_file", "current_game_file",
 	};
@@ -187,7 +202,10 @@ static int xcy_configure(struct xcy_reclaim_policy *policy, u64 *grace_ms, u64 *
 			if (!strcmp(key, paths[i])) {
 				if (!xcy_config_path(value))
 					return -EINVAL;
-				files[XCY_NORMAL + i].path = value;
+				if (XCY_NORMAL + i < XCY_STATIC_INPUTS)
+					files[XCY_NORMAL + i].path = value;
+				else
+					sp->game_path = value;
 				break;
 			}
 		}
@@ -200,11 +218,13 @@ static int xcy_configure(struct xcy_reclaim_policy *policy, u64 *grace_ms, u64 *
 	}
 	if (enabled != 1 || !grace || !scene_age || grace > U32_MAX / 1000 || scene_age > U32_MAX / 1000)
 		return -EINVAL;
-	for (i = XCY_NORMAL; i <= XCY_GAME; ++i)
+	for (i = XCY_NORMAL; i < XCY_STATIC_INPUTS; ++i)
 		if (!files[i].path)
 			return -EINVAL;
-	*grace_ms = grace * 1000U;
-	*scene_valid_ms = scene_age * 1000U;
+	if (!sp->game_path)
+		return -EINVAL;
+	sp->grace_ms = grace * 1000U;
+	sp->scene_valid_ms = scene_age * 1000U;
 	return 0;
 }
 
@@ -431,6 +451,70 @@ destroy:
 	return ERR_PTR(error);
 }
 
+static void xcy_static_policy_release(struct kref *ref)
+{
+	struct xcy_static_policy *sp = container_of(ref, struct xcy_static_policy, ref);
+	size_t i;
+
+	for (i = 0; i < XCY_STATIC_INPUTS; ++i) {
+		xcy_snapshot_free(sp->files[i].names);
+		xcy_snapshot_free(sp->files[i].data);
+	}
+	kfree(sp);
+}
+
+static bool xcy_static_policy_current(const struct xcy_static_policy *sp)
+{
+	size_t i;
+
+	if (!sp || sp->authority != policy_generation)
+		return false;
+	for (i = 0; i < XCY_STATIC_INPUTS; ++i)
+		if (!xcy_file_current(&sp->files[i]))
+			return false;
+	return true;
+}
+
+static int xcy_static_policy_load(struct xcy_static_policy **out)
+{
+	struct xcy_static_policy *sp;
+	size_t i;
+	int error;
+
+	if (xcy_static_policy_current(cached_static)) {
+		kref_get(&cached_static->ref);
+		*out = cached_static;
+		return 0;
+	}
+	sp = kzalloc(sizeof(*sp), GFP_KERNEL);
+	if (!sp)
+		return -ENOMEM;
+	kref_init(&sp->ref);
+	sp->authority = policy_generation;
+	sp->files[XCY_CONFIG].path = XCY_CONFIG_DIR "proc_guard.conf";
+	error = xcy_read_policy_file(&sp->files[XCY_CONFIG], 16384, GLOBAL_ROOT_UID, false, 0);
+	if (!error)
+		error = xcy_configure_static(sp);
+	for (i = 0; !error && i < ARRAY_SIZE(sp->lists); ++i) {
+		error = xcy_read_policy_file(&sp->files[XCY_NORMAL + i], XCY_LIST_LIMIT,
+					     GLOBAL_ROOT_UID, false, 0);
+		if (!error)
+			error = xcy_policy_names(&sp->files[XCY_NORMAL + i], &sp->lists[i]);
+	}
+	if (!error && !xcy_static_policy_current(sp))
+		error = -ESTALE;
+	if (error) {
+		kref_put(&sp->ref, xcy_static_policy_release);
+		return error;
+	}
+	if (cached_static)
+		kref_put(&cached_static->ref, xcy_static_policy_release);
+	cached_static = sp;
+	kref_get(&sp->ref);
+	*out = sp;
+	return 0;
+}
+
 void xcy_reclaim_policy_put(struct xcy_reclaim_policy *policy)
 {
 	size_t i;
@@ -440,10 +524,12 @@ void xcy_reclaim_policy_put(struct xcy_reclaim_policy *policy)
 	xcy_reclaim_protection_free(&policy->scene);
 	if (policy->files[XCY_SYNC].data)
 		memzero_explicit(policy->files[XCY_SYNC].data, policy->files[XCY_SYNC].stamp.size + 2);
-	for (i = 0; i < XCY_INPUTS; ++i) {
+	for (i = XCY_STATIC_INPUTS; i < XCY_INPUTS; ++i) {
 		xcy_snapshot_free(policy->files[i].names);
 		xcy_snapshot_free(policy->files[i].data);
 	}
+	if (policy->static_part)
+		kref_put(&policy->static_part->ref, xcy_static_policy_release);
 	kfree(policy);
 }
 
@@ -451,7 +537,12 @@ static bool xcy_policy_files_current(const struct xcy_reclaim_policy *policy)
 {
 	size_t i;
 
-	for (i = 0; i < XCY_INPUTS; ++i)
+	if (!policy->static_part)
+		return false;
+	for (i = 0; i < XCY_STATIC_INPUTS; ++i)
+		if (!xcy_file_current(&policy->static_part->files[i]))
+			return false;
+	for (i = XCY_STATIC_INPUTS; i < XCY_INPUTS; ++i)
 		if (!xcy_file_current(&policy->files[i]))
 			return false;
 	return !xcy_safe_dir(XCY_SYNC_DIR, GLOBAL_ROOT_UID, 0022);
@@ -460,22 +551,20 @@ static bool xcy_policy_files_current(const struct xcy_reclaim_policy *policy)
 int xcy_reclaim_policy_get(struct xcy_reclaim_protection *protection, u64 *grace_ms,
 			  struct xcy_reclaim_policy **result)
 {
-	struct xcy_reclaim_names *lists[] = {
-		&protection->package_whitelist, &protection->full_whitelist, &protection->exact_whitelist,
-	};
 	struct xcy_reclaim_policy *policy;
 	struct xcy_policy_file *files;
 	const struct cred *previous;
-	u64 scene_valid_ms;
-	size_t i;
+	u64 scene_valid_ms = XCY_SCENE_AGE_MS;
 	int error = -ENOKEY;
 
 	policy = kzalloc(sizeof(*policy), GFP_KERNEL);
 	if (!policy)
 		return -ENOMEM;
 	files = policy->files;
-	files[XCY_CONFIG].path = XCY_CONFIG_DIR "proc_guard.conf";
 	files[XCY_SYNC].path = XCY_SYNC_DIR "/sync-round.json";
+	memset(&protection->package_whitelist, 0, sizeof(protection->package_whitelist));
+	memset(&protection->full_whitelist, 0, sizeof(protection->full_whitelist));
+	memset(&protection->exact_whitelist, 0, sizeof(protection->exact_whitelist));
 	protection->current_game = NULL;
 	protection->sync_uid = 0;
 	protection->sync_expires_ms = 0;
@@ -484,17 +573,17 @@ int xcy_reclaim_policy_get(struct xcy_reclaim_protection *protection, u64 *grace
 		goto unlock;
 	policy->authority = policy_generation;
 	previous = override_creds(policy_cred);
-	error = xcy_read_policy_file(&files[XCY_CONFIG], 16384, GLOBAL_ROOT_UID, false, 0);
-	if (!error)
-		error = xcy_configure(policy, grace_ms, &scene_valid_ms);
-	for (i = 0; !error && i < ARRAY_SIZE(lists); ++i) {
-		memset(lists[i], 0, sizeof(*lists[i]));
-		error = xcy_read_policy_file(&files[XCY_NORMAL + i], XCY_LIST_LIMIT, GLOBAL_ROOT_UID, false, 0);
-		if (!error)
-			error = xcy_policy_names(&files[XCY_NORMAL + i], lists[i]);
+	error = xcy_static_policy_load(&policy->static_part);
+	if (!error) {
+		*grace_ms = policy->static_part->grace_ms;
+		scene_valid_ms = policy->static_part->scene_valid_ms;
+		protection->package_whitelist = policy->static_part->lists[0];
+		protection->full_whitelist = policy->static_part->lists[1];
+		protection->exact_whitelist = policy->static_part->lists[2];
+		files[XCY_GAME].path = policy->static_part->game_path;
+		error = xcy_read_policy_file(&files[XCY_GAME], XCY_MEMORY_PACKAGE_BYTES,
+					     GLOBAL_ROOT_UID, true, 0);
 	}
-	if (!error)
-		error = xcy_read_policy_file(&files[XCY_GAME], XCY_MEMORY_PACKAGE_BYTES, GLOBAL_ROOT_UID, true, 0);
 	if (!error && files[XCY_GAME].data) {
 		char *game = strim(files[XCY_GAME].data);
 		xcy_memory_token_t token = { .text = game, .len = strlen(game) };
@@ -606,6 +695,10 @@ static ssize_t xcy_policy_write(struct file *file, const char __user *buffer,
 			allow_signals = enable;
 		}
 	}
+	if (cached_static) {
+		kref_put(&cached_static->ref, xcy_static_policy_release);
+		cached_static = NULL;
+	}
 	atomic_set(&policy_active, policy_cred != NULL ? 1 : 0);
 	scene_ready = false;
 	++policy_generation;
@@ -705,5 +798,11 @@ int xcy_reclaim_policy_register(void (*notify)(const struct xcy_reclaim_protecti
 
 void xcy_reclaim_policy_unregister(void)
 {
+	mutex_lock(&policy_lock);
+	if (cached_static) {
+		kref_put(&cached_static->ref, xcy_static_policy_release);
+		cached_static = NULL;
+	}
+	mutex_unlock(&policy_lock);
 	WRITE_ONCE(scene_changed, NULL);
 }

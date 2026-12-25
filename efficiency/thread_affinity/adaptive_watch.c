@@ -57,6 +57,13 @@ static uint64_t current_boot_count;
 static int feedback_timer = -1, producer_watch = -1;
 static struct scene_provenance admitted;
 static struct stat admitted_record;
+static struct {
+	bool loaded;
+	bool dirty;
+	struct stat stamp;
+	char (*packages)[PACKAGE_SIZE];
+	size_t count;
+} game_cache;
 
 static bool read_line(const char *path, char *line, size_t capacity)
 {
@@ -336,28 +343,103 @@ static bool display_off(const char *path)
 	return off;
 }
 
+static bool same_game_stamp(const struct stat *first, const struct stat *second)
+{
+	return first->st_dev == second->st_dev && first->st_ino == second->st_ino &&
+		first->st_size == second->st_size &&
+		first->st_mtim.tv_sec == second->st_mtim.tv_sec &&
+		first->st_mtim.tv_nsec == second->st_mtim.tv_nsec &&
+		first->st_ctim.tv_sec == second->st_ctim.tv_sec &&
+		first->st_ctim.tv_nsec == second->st_ctim.tv_nsec;
+}
+
+static void clear_game_cache(void)
+{
+	free(game_cache.packages);
+	game_cache.packages = NULL;
+	game_cache.count = 0;
+	game_cache.loaded = false;
+	game_cache.dirty = false;
+}
+
+static void refresh_game_cache(const char *path)
+{
+	struct stat st, opened;
+	FILE *file;
+	char line[4096];
+	char (*packages)[PACKAGE_SIZE] = NULL;
+	size_t count = 0, capacity = 0;
+
+	if (!path || stat(path, &st) != 0) {
+		clear_game_cache();
+		return;
+	}
+	if (game_cache.loaded && !game_cache.dirty && same_game_stamp(&game_cache.stamp, &st))
+		return;
+	file = fopen(path, "re");
+	if (!file) {
+		clear_game_cache();
+		return;
+	}
+	if (fstat(fileno(file), &opened) != 0) {
+		fclose(file);
+		clear_game_cache();
+		return;
+	}
+	while (fgets(line, sizeof(line), file)) {
+		const char *attr, *end;
+		char pkg[PACKAGE_SIZE];
+
+		if (!strstr(line, "<boolean ") || !strstr(line, "value=\"true\""))
+			continue;
+		attr = strstr(line, "name=\"");
+		if (!attr)
+			continue;
+		attr += 6;
+		end = strchr(attr, '"');
+		if (!end || end == attr || (size_t)(end - attr) >= PACKAGE_SIZE)
+			continue;
+		memcpy(pkg, attr, (size_t)(end - attr));
+		pkg[end - attr] = '\0';
+		if (!package_name(pkg, pkg))
+			continue;
+		if (count == capacity) {
+			size_t next_cap = capacity ? capacity * 2 : 32;
+			char (*grown)[PACKAGE_SIZE] = realloc(packages, next_cap * sizeof(*packages));
+
+			if (!grown) {
+				free(packages);
+				fclose(file);
+				clear_game_cache();
+				return;
+			}
+			packages = grown;
+			capacity = next_cap;
+		}
+		memcpy(packages[count++], pkg, PACKAGE_SIZE);
+	}
+	fclose(file);
+	if (count > 1)
+		qsort(packages, count, sizeof(*packages), compare_names);
+	free(game_cache.packages);
+	game_cache.packages = packages;
+	game_cache.count = count;
+	game_cache.stamp = opened;
+	game_cache.loaded = true;
+	game_cache.dirty = false;
+}
+
 static bool is_scene_game(const char *path, const char *package)
 {
-	char line[4096], name[PACKAGE_SIZE + 8];
-	bool game = false;
-	FILE *file;
-
 	if (!path || !*package || !strcmp(package, "com.oplus.games") ||
 	    !strcmp(package, "com.nearme.gamecenter") || !strcmp(package, "com.xiaoji.egggame") ||
 	    !strcmp(package, "com.antutu.ABenchMark") || !strncmp(package, "com.winlator", 12))
 		return false;
-	file = fopen(path, "re");
-	if (!file)
+	refresh_game_cache(path);
+	if (!game_cache.count)
 		return false;
-	snprintf(name, sizeof(name), "name=\"%s\"", package);
-	while (fgets(line, sizeof(line), file)) {
-		if (strstr(line, "<boolean ") && strstr(line, name) && strstr(line, "value=\"true\"")) {
-			game = true;
-			break;
-		}
-	}
-	fclose(file);
-	return game;
+	return bsearch(package, game_cache.packages, game_cache.count,
+		       sizeof(*game_cache.packages), compare_names) != NULL;
 }
 
 static int submit_context(int ctl, const char *node, const char *brightness, const char *games,
@@ -474,11 +556,17 @@ static int read_events(int fd, const struct source *scene, const struct source *
 			errno = ENOENT;
 			return -1;
 		}
-		if ((event->mask & IN_Q_OVERFLOW) || event->wd == panel_watch ||
-		    (event->len && ((event->wd == scene->watch && !strcmp(event->name, scene->name)) ||
-		     (event->wd == brightness->watch && !strcmp(event->name, brightness->name)) ||
-		     (event->wd == games->watch && !strcmp(event->name, games->name)))))
+		if (event->mask & IN_Q_OVERFLOW) {
+			game_cache.dirty = true;
 			changed = true;
+		} else if (event->wd == panel_watch ||
+		    (event->len && ((event->wd == scene->watch && !strcmp(event->name, scene->name)) ||
+		     (event->wd == brightness->watch && !strcmp(event->name, brightness->name))))) {
+			changed = true;
+		} else if (event->len && event->wd == games->watch && !strcmp(event->name, games->name)) {
+			game_cache.dirty = true;
+			changed = true;
+		}
 	}
 	return changed;
 }
@@ -579,5 +667,6 @@ out:
 	free(scene.directory);
 	free(panel.directory);
 	free(game_list.directory);
+	clear_game_cache();
 	return ret;
 }

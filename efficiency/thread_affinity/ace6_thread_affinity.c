@@ -1001,6 +1001,23 @@ static void apply_snapshot(const struct scene_context *previous, bool scene_chan
 	pid_t last_tgid = 0;
 	unsigned int i;
 
+	/* Initialize game_leader before applying non-leader threads in the same snapshot
+	 * so game threads immediately receive game_mask() instead of foreground mask.
+	 */
+	if (scene && scene->game && !game_leader && scene->foreground[0]) {
+		for (i = 0; i < snapshot.count; i++) {
+			struct task_struct *task = snapshot.tasks[i];
+
+			if (task != task->group_leader || !task_eligible(task))
+				continue;
+			if (process_name(task, name) && !strcmp(scene->foreground, name)) {
+				start_game(task, name);
+				break;
+			}
+		}
+		name[0] = '\0';
+	}
+
 	for (i = 0; i < snapshot.count; i++) {
 		struct task_struct *task = snapshot.tasks[i];
 		pid_t tgid = task_tgid_nr(task);

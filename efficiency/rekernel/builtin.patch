@@ -42,8 +42,11 @@
  ccflags-y += -DREKERNEL_VERSION=\"$(REKERNEL_VERSION)\"
 --- a/rekernel_binder.c
 +++ b/rekernel_binder.c
-@@ -19,7 +19,7 @@
+@@ -17,9 +17,10 @@
+ #include <linux/kprobes.h>
+ #include <linux/hashtable.h>
  #include <linux/tracepoint.h>
++#include <linux/spinlock.h>
  #include <linux/workqueue.h>
  #include <trace/hooks/binder.h>
 -#include <../android/binder_internal.h>
@@ -51,7 +54,89 @@
  #include <linux/pid_namespace.h>
  #include "rekernel_internal.h"
  
-@@ -504,7 +504,7 @@
+@@ -54,6 +55,47 @@
+ #define REKERNEL_TF_UPDATE_TXN 0x40
+ #endif
+ 
++#define REKERNEL_ALLOC_RING_SIZE 16
++
++struct rekernel_alloc_event {
++	pid_t from_pid;
++	uid_t from_uid;
++	pid_t target_pid;
++	uid_t target_uid;
++};
++
++static DEFINE_SPINLOCK(rekernel_alloc_lock);
++static struct rekernel_alloc_event rekernel_alloc_ring[REKERNEL_ALLOC_RING_SIZE];
++static unsigned int rekernel_alloc_head;
++static unsigned int rekernel_alloc_tail;
++
++static void rekernel_alloc_workfn(struct work_struct *work)
++{
++	struct rekernel_alloc_event ev;
++	unsigned long flags;
++
++	for (;;) {
++		spin_lock_irqsave(&rekernel_alloc_lock, flags);
++		if (rekernel_alloc_head == rekernel_alloc_tail) {
++			spin_unlock_irqrestore(&rekernel_alloc_lock, flags);
++			break;
++		}
++		ev = rekernel_alloc_ring[rekernel_alloc_tail & (REKERNEL_ALLOC_RING_SIZE - 1)];
++		rekernel_alloc_tail++;
++		spin_unlock_irqrestore(&rekernel_alloc_lock, flags);
++
++		if (rekernel_netlink_ready()) {
++			char binder_kmsg[PACKET_SIZE];
++			int len = scnprintf(binder_kmsg, sizeof(binder_kmsg),
++				"type=Binder,bindertype=free_buffer_full,oneway=1,from_pid=%d,from=%d,target_pid=%d,target=%d,rpc_name=%s,code=%d;",
++				ev.from_pid, ev.from_uid, ev.target_pid, ev.target_uid, "FREE_BUFFER_FULL", -1);
++			sendMessage(binder_kmsg, len);
++		}
++	}
++}
++
++static DECLARE_WORK(rekernel_alloc_work, rekernel_alloc_workfn);
++
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0))
+ static void line_binder_alloc_new_buf_locked(void *data, size_t size, size_t *free_async_space, int is_async, bool *should_fail)
+ #elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
+@@ -91,9 +133,22 @@
+ 			pr_info("[Re-Kernel LKM] Binder Free buffer full! from=%d | target=%d\n", task_uid(current).val, target_uid);
+ #endif
+ 			if (rekernel_netlink_ready()) {
+-				char binder_kmsg[PACKET_SIZE];
+-				int len = scnprintf(binder_kmsg, sizeof(binder_kmsg), "type=Binder,bindertype=free_buffer_full,oneway=1,from_pid=%d,from=%d,target_pid=%d,target=%d,rpc_name=%s,code=%d;", task_tgid_nr(current), task_uid(current).val, target_tgid, target_uid, "FREE_BUFFER_FULL", -1);
+-				sendMessage(binder_kmsg, len);
++				unsigned long flags;
++
++				spin_lock_irqsave(&rekernel_alloc_lock, flags);
++				if (rekernel_alloc_head - rekernel_alloc_tail < REKERNEL_ALLOC_RING_SIZE) {
++					struct rekernel_alloc_event *ev =
++						&rekernel_alloc_ring[rekernel_alloc_head & (REKERNEL_ALLOC_RING_SIZE - 1)];
++					ev->from_pid = task_tgid_nr(current);
++					ev->from_uid = task_uid(current).val;
++					ev->target_pid = target_tgid;
++					ev->target_uid = target_uid;
++					rekernel_alloc_head++;
++					spin_unlock_irqrestore(&rekernel_alloc_lock, flags);
++					queue_work(system_freezable_power_efficient_wq, &rekernel_alloc_work);
++				} else {
++					spin_unlock_irqrestore(&rekernel_alloc_lock, flags);
++				}
+ 			}
+ 		}
+ 	}
+@@ -454,6 +509,7 @@
+ 	unregister_trace_android_vh_binder_alloc_new_buf_locked(line_binder_alloc_new_buf_locked, NULL);
+ 	unregister_trace_android_vh_binder_reply(line_binder_reply, NULL);
+ 	unregister_trace_android_vh_binder_trans(line_binder_transaction, NULL);
++	cancel_work_sync(&rekernel_alloc_work);
+ }
+ 
+ #ifdef CLEAN_UP_ASYNC_BINDER
+@@ -504,7 +560,7 @@
  		return -ENOENT;
  	}
  
@@ -145,3 +230,14 @@
  #endif
  
  	return LINE_SUCCESS;
+--- a/rekernel_signal.c
++++ b/rekernel_signal.c
+@@ -82,7 +82,7 @@
+ 			ev->dst_uid = task_uid(dst).val;
+ 			rekernel_sig_head++;
+ 			spin_unlock_irqrestore(&rekernel_sig_lock, flags);
+-			schedule_work(&rekernel_sig_work);
++			queue_work(system_freezable_power_efficient_wq, &rekernel_sig_work);
+ 		} else {
+ 			spin_unlock_irqrestore(&rekernel_sig_lock, flags);
+ 		}

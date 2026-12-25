@@ -80,7 +80,7 @@ diff --git a/mm/page_io.c b/mm/page_io.c
  #include "swap.h"
  
  #undef CREATE_TRACE_POINTS
-@@ -179,6 +182,249 @@
+@@ -179,6 +182,237 @@
   * We may have stale swap cache pages in memory: notice
   * them here and get rid of the unnecessary final write.
   */
@@ -137,28 +137,16 @@ diff --git a/mm/page_io.c b/mm/page_io.c
 +	folio_put(folio);
 +}
 +
-+static bool kcompressd_has_work(struct kcompress_node *kc)
-+{
-+	unsigned long flags;
-+	bool pending;
-+
-+	spin_lock_irqsave(&kc->lock, flags);
-+	pending = kc->tail != kc->head;
-+	spin_unlock_irqrestore(&kc->lock, flags);
-+	return pending;
-+}
-+
 +static struct folio *kcompressd_pop(struct kcompress_node *kc)
 +{
-+	unsigned long flags;
 +	struct folio *folio = NULL;
 +
-+	spin_lock_irqsave(&kc->lock, flags);
++	spin_lock(&kc->lock);
 +	if (kc->tail != kc->head) {
 +		folio = kc->ring[kc->head & KCOMPRESS_RING_MASK];
 +		kc->head++;
 +	}
-+	spin_unlock_irqrestore(&kc->lock, flags);
++	spin_unlock(&kc->lock);
 +	return folio;
 +}
 +
@@ -180,7 +168,7 @@ diff --git a/mm/page_io.c b/mm/page_io.c
 +
 +	while (!kthread_should_stop()) {
 +		wait_event_idle(kc->work_wq,
-+				kcompressd_has_work(kc) || kthread_should_stop());
++				atomic_read(&kc->inflight) > 0 || kthread_should_stop());
 +		while ((folio = kcompressd_pop(kc)) != NULL) {
 +			kcompressd_do_swapout(folio);
 +			if (atomic_dec_and_test(&kc->inflight))
@@ -296,8 +284,8 @@ diff --git a/mm/page_io.c b/mm/page_io.c
 +	int nid = numa_node_id();
 +	struct kcompress_node *kc;
 +	unsigned int limit = READ_ONCE(vm_kcompressd);
-+	unsigned long flags;
 +	bool queued = false;
++	bool need_wake = false;
 +
 +	if (!current_is_kswapd() || !limit || nid < 0 || nid >= MAX_NUMNODES)
 +		return false;
@@ -311,18 +299,18 @@ diff --git a/mm/page_io.c b/mm/page_io.c
 +	if (limit >= KCOMPRESS_RING_SIZE)
 +		limit = KCOMPRESS_RING_SIZE - 1U;
 +
-+	spin_lock_irqsave(&kc->lock, flags);
++	spin_lock(&kc->lock);
 +	if ((unsigned int)(kc->tail - kc->head) < limit) {
 +		folio_get(folio);
 +		kc->ring[kc->tail & KCOMPRESS_RING_MASK] = folio;
 +		kc->tail++;
-+		atomic_inc(&kc->inflight);
++		need_wake = (atomic_inc_return(&kc->inflight) == 1);
 +		kc->last_enqueued = folio;
 +		queued = true;
 +	}
-+	spin_unlock_irqrestore(&kc->lock, flags);
++	spin_unlock(&kc->lock);
 +
-+	if (queued)
++	if (need_wake)
 +		wake_up(&kc->work_wq);
 +	return queued;
 +}
@@ -330,7 +318,7 @@ diff --git a/mm/page_io.c b/mm/page_io.c
  int swap_writepage(struct page *page, struct writeback_control *wbc)
  {
  	struct folio *folio = page_folio(page);
-@@ -198,6 +444,8 @@
+@@ -198,6 +432,8 @@
  		folio_unlock(folio);
  		return ret;
  	}

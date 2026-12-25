@@ -91,12 +91,14 @@ ZMS_BIO_COMBINED_DRIVER = (STATS_PLATFORM_DRIVER_SHA256,
                            "2a8dfb3821174e1e7dcdf5f383867553d18e77b19d3a2f7ff1df14849f0d8079")
 
 ZMS_OPT_PATCH = "zms-noio-gc-pack.patch"
-ZMS_OPT_PATCH_SHA256 = "b60ab830beea4d819121a972173aab0a278807c956cbcabd6ca5877690587db4"
+ZMS_OPT_PATCH_SHA256 = "1ef53715751fa6c2698e338e2032f9868a0e1fb685def832aa67a8236e4b6fb8"
 ZMS_OPT_SOURCES = {
     DRIVER + "/zram_drv.c": (ZMS_BIO_COMBINED_DRIVER[1],
                              "b106b809cdc3963616af75d461dceb03b688327bed936dad61f5083254ab2c7b"),
     DRIVER + "/zms.c": (ZMS_BIO_SOURCES[DRIVER + "/zms.c"][1],
                         "bf95c8296b7c63bfa2a2cd293c85d2546f2110f2851ab4db86a031c0d4bafe52"),
+    DRIVER + "/sddc/crystal_sddc.c": (SDDC_STATS["files"][DRIVER + "/sddc/crystal_sddc.c"]["after_stats_sha256"],
+                                      "5ce422a46936271819dfe169f9fdaae6e2cde5f63c8398512ad4310586ea3984"),
 }
 
 
