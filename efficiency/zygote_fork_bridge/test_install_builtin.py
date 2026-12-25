@@ -94,6 +94,9 @@ static int show_smaps_rollup(struct seq_file *m, void *v)
 static ssize_t pagemap_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
 {
 \t\tret = walk_page_range(mm, start_vaddr, end, &pagemap_ops, &pm);
+#ifdef CONFIG_KSU_SUSFS_SUS_MAP
+bypass_orig_flow:
+#endif
 \t\tmmap_read_unlock(mm);
 \treturn ret;
 }

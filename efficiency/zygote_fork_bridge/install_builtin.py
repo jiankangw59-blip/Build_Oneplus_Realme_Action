@@ -156,13 +156,9 @@ TM_NUMA_HOOK = (
     "\t/* Ensure we start with an empty set of numa_maps statistics. */\n"
 )
 
-TM_PAGEMAP_SEAM = (
-    "\t\tret = walk_page_range(mm, start_vaddr, end, &pagemap_ops, &pm);\n"
-    "\t\tmmap_read_unlock(mm);\n"
-)
+TM_PAGEMAP_SEAM = "\t\tret = walk_page_range(mm, start_vaddr, end, &pagemap_ops, &pm);\n"
 TM_PAGEMAP_HOOK = (
     "\t\tret = walk_page_range(mm, start_vaddr, end, &pagemap_ops, &pm);\n"
-    "\t\tmmap_read_unlock(mm);\n"
     "\t\tzfb_cloak_mask_pagemap(mm, start_vaddr, (u64 *)pm.buffer, pm.pos);\n"
 )
 
