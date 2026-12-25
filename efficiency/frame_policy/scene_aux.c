@@ -218,9 +218,9 @@ static int core(u32 cpu, bool wanted, const struct fp_scene_aux_cpu *profile, bo
 		if (bounds_only && !slot)
 			continue;
 
-		error = read_core(cpu, observed);
-		if (error)
-			return error;
+		/* Reuse the previous step's post-write readback (or initial read_core)
+		 * instead of re-reading 3 sysfs files before every single step.
+		 */
 		for (j = 0; j < 3; j++)
 			expected[j] = leases[j].last;
 		if (memcmp(observed, expected, sizeof(observed))) {

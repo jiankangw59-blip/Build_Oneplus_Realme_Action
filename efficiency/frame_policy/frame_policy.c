@@ -22,6 +22,7 @@
 #include <linux/platform_device.h>
 #include <linux/perf_event.h>
 #include <linux/pm_qos.h>
+#include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/stat.h>
@@ -93,14 +94,13 @@ struct fp_pmu {
 	struct perf_event *cycles;
 	u64 count, enabled, running, timestamp;
 	u64 contention_at;
-};
+} ____cacheline_aligned_in_smp;
 
 struct fp_game_cpu {
-	u64 runtime_ns, previous_ns, running_runtime;
+	u64 runtime_ns, previous_ns, running_runtime, switches;
 	u32 policy_index;
-	/* Borrowed only while holding frame_lock; cleared before task can exit. */
-	struct task_struct *running;
-};
+	bool running_target;
+} ____cacheline_aligned_in_smp;
 
 struct fp_fas_batch_state {
 	struct fp_fas_feedback feedback;
@@ -173,9 +173,15 @@ static struct device *gpu_device;
 static struct file *gpu_governor_file;
 static u32 gpu_mode_original, gpu_mode_last;
 static bool gpu_mode_owned, gpu_mode_conflict;
-static struct task_struct *target;
+static struct task_struct *target ____cacheline_aligned_in_smp;
 static struct mm_struct *target_mm;
-static struct fp_call calls[FP_CALLS];
+static bool configured, source_valid, source_game, display_off, registered;
+static bool scene_inactive;
+static bool game_active, scene_active, scene_trace;
+static u64 generation, applied_generation;
+static cpumask_t cluster_masks[FP_MAX_CPUS];
+
+static struct fp_call calls[FP_CALLS] ____cacheline_aligned_in_smp;
 static struct fp_fence_watch gpu_watches[FP_CALLS];
 static struct fp_control gpu_control;
 static struct fp_stream streams[FP_STREAMS];
@@ -186,10 +192,7 @@ static struct {
 	bool inactive, feedback_expired;
 	u64 provider_epoch, feedback_deadline;
 } pending_scene;
-static bool configured, source_valid, source_game, display_off, registered;
-static bool scene_inactive;
-static bool game_active, scene_active, scene_trace;
-static u64 generation, applied_generation, last_frame_ns, last_work_ns;
+static u64 last_frame_ns, last_work_ns;
 static u64 last_frame_interval_ns, late_frame_ns, late_rate_generation;
 static u32 last_frame_margin_mfps;
 static bool late_sent;
@@ -566,6 +569,28 @@ static void remove_requests(void)
 	scene_profile = NULL;
 }
 
+static struct cpufreq_policy *fp_cpufreq_cluster_get(unsigned int index)
+{
+	struct cpufreq_policy *policy;
+	unsigned int cpu;
+
+	if (index >= configuration.cpu_count)
+		return NULL;
+	policy = cpufreq_cpu_get(configuration.cpus[index].cpu);
+	if (policy) {
+		cpumask_copy(&cluster_masks[index], policy->related_cpus);
+		return policy;
+	}
+	for_each_cpu(cpu, &cluster_masks[index]) {
+		if (!cpu_online(cpu))
+			continue;
+		policy = cpufreq_cpu_get(cpu);
+		if (policy)
+			return policy;
+	}
+	return NULL;
+}
+
 static int add_requests_for(bool game, const struct fp_limits *game_limits)
 {
 	unsigned int i, j;
@@ -584,7 +609,7 @@ static int add_requests_for(bool game, const struct fp_limits *game_limits)
 				limits = &game_limits[i];
 			else if (!game && scene_profile)
 				limits = &scene_profile->cpus[i].limits;
-			request->policy = cpufreq_cpu_get(cpu->cpu);
+			request->policy = fp_cpufreq_cluster_get(i);
 			if (!request->policy) {
 				error = -ENODEV;
 				goto fail;
@@ -788,10 +813,12 @@ static struct task_struct *find_game(const char *package)
 	rcu_read_unlock();
 	if (!full) {
 		for (i = 0; i < count; i++) {
+			size_t pkg_len = strlen(package);
 			int length = get_cmdline(leaders[i], name, sizeof(name));
 
-			if (length > strlen(package) && length < sizeof(name) &&
-			    !memcmp(name, package, strlen(package) + 1)) {
+			if (pkg_len < sizeof(name) && length > (int)pkg_len &&
+			    length <= (int)sizeof(name) &&
+			    !memcmp(name, package, pkg_len + 1)) {
 				get_task_struct(leaders[i]);
 				result = leaders[i];
 				break;
@@ -1062,6 +1089,8 @@ static void fp_binder_transaction(void *data, bool reply,
 	unsigned int i;
 	pid_t tid;
 	u64 entered_ns;
+	u64 prev_surface = 0, prev_epoch = 0, prev_entered_ns = 0;
+	bool commit_nofence = false;
 
 	if (reply || !t || current->mm != READ_ONCE(target_mm))
 		return;
@@ -1087,6 +1116,20 @@ static void fp_binder_transaction(void *data, bool reply,
 				slot = &calls[i];
 		}
 	}
+	/* If the previous SurfaceFlinger layer call from this thread never
+	 * carried a sync_file FD (Fence::NO_FENCE / already GPU-ready), commit
+	 * it now before overwriting the per-thread slot.
+	 */
+	if (slot->tid == tid && slot->start_time == current->start_boottime &&
+	    slot->has_layer_node && !slot->committed && slot->surface &&
+	    slot->generation == generation &&
+	    entered_ns > slot->entered_ns &&
+	    entered_ns - slot->entered_ns < FP_INACTIVITY_NS) {
+		prev_surface = slot->surface;
+		prev_epoch = slot->generation;
+		prev_entered_ns = slot->entered_ns;
+		commit_nofence = true;
+	}
 	*slot = (struct fp_call){
 		.tid = tid,
 		.debug_id = t->debug_id,
@@ -1099,6 +1142,9 @@ static void fp_binder_transaction(void *data, bool reply,
 	};
 out:
 	spin_unlock_irqrestore(&frame_lock, flags);
+	if (commit_nofence)
+		record_game_frame(prev_surface, prev_epoch, prev_entered_ns,
+				  entered_ns, NULL, true);
 }
 
 static void fp_binder_ref_to_node(void *data, struct binder_transaction *t,
@@ -1111,7 +1157,10 @@ static void fp_binder_ref_to_node(void *data, struct binder_transaction *t,
 
 	if (!t || !node || current->mm != READ_ONCE(target_mm))
 		return;
-	if (!is_surfaceflinger_proc(node->proc))
+	/* Never dereference node->proc without node->lock; t->to_proc is pinned
+	 * for the transaction lifetime and was already verified as surfaceflinger.
+	 */
+	if (READ_ONCE(node->proc) != t->to_proc)
 		return;
 	tid = task_pid_nr(current);
 	spin_lock_irqsave(&frame_lock, flags);
@@ -1559,12 +1608,16 @@ static void scene_switch(void *data, bool preempt, struct task_struct *previous,
 	}
 	if (READ_ONCE(scene_sched_events.watch_kswapd)) {
 		bool prev_kswapd = (READ_ONCE(previous->flags) & PF_KTHREAD) &&
+				   previous->comm[0] == 'k' &&
 				   !strcmp(previous->comm, "kswapd0");
 		bool next_kswapd = (READ_ONCE(next->flags) & PF_KTHREAD) &&
+				   next->comm[0] == 'k' &&
 				   !strcmp(next->comm, "kswapd0");
+		u64 kswapd_start = READ_ONCE(scene_sched_events.kswapd.running_ns);
 
 		if (unlikely(prev_kswapd || next_kswapd ||
-			     READ_ONCE(scene_sched_events.kswapd.running_ns))) {
+			     (kswapd_start && now > kswapd_start &&
+			      now - kswapd_start >= 10000000ULL))) {
 			spin_lock_irqsave(&frame_lock, flags);
 			pulse = fp_scene_event_sched_switch(&scene_sched_events, scene_activity_epoch, now,
 				scene_panel_peak, prev_kswapd, next_kswapd);
@@ -1572,9 +1625,14 @@ static void scene_switch(void *data, bool preempt, struct task_struct *previous,
 		}
 	}
 	due = atomic64_read(&next_scene_sample);
-	if (contention || pulse || (now >= due &&
-	    atomic64_cmpxchg(&next_scene_sample, due, now + 80000000ULL) == due))
+	if (contention || pulse) {
+		if (now + 80000000ULL > due)
+			atomic64_set(&next_scene_sample, now + 80000000ULL);
 		irq_work_queue(&scene_irq_work);
+	} else if (now >= due &&
+		   atomic64_cmpxchg(&next_scene_sample, due, now + 80000000ULL) == due) {
+		irq_work_queue(&scene_irq_work);
+	}
 }
 
 static void scene_irq(struct irq_work *work)
@@ -1734,7 +1792,7 @@ static void apply_scene(struct work_struct *work)
 	aux_profile = fp_scene_aux_for(foreground, source_game, display_off, scene_inactive);
 	options = fp_scene_aux_options();
 	for (i = 0; i < configuration.cpu_count; i++) {
-		struct cpufreq_policy *policy = cpufreq_cpu_get(configuration.cpus[i].cpu);
+		struct cpufreq_policy *policy = fp_cpufreq_cluster_get(i);
 		const struct fp_scene_aux_cpu *native = native_scene_cpu(i);
 		u32 ceiling, sample_count = 0;
 		int error;
@@ -1776,6 +1834,16 @@ static void apply_scene(struct work_struct *work)
 				init_cpu_pmu_locked(cpu);
 				cpus_read_unlock();
 				complete = false;
+				continue;
+			}
+			/* Avoid waking idle CPUs (especially Prime cores) with remote
+			 * perf_event_read_value() IPIs; idle CPUs have zero active demand.
+			 */
+			if (idle_cpu(cpu)) {
+				if (sample_count < FP_SCENE_LIMITER_MAX_CPUS)
+					scene_cpu_samples[sample_count++] =
+						(struct fp_scene_limiter_cpu_sample){cpu, 0, true};
+				have_data = true;
 				continue;
 			}
 			count = perf_event_read_value(sample->cycles, &enabled, &running);
@@ -1895,6 +1963,14 @@ static void apply_scene(struct work_struct *work)
 		cpufreq_cpu_put(policy);
 		if (epoch != READ_ONCE(generation))
 			break;
+		if (native) {
+			/* Renew the cap lease on every healthy native sample so steady-state
+			 * capping does not expire every 160 ms into a 200 ms hold blackout.
+			 */
+			scene_cap_deadline = boottime + FP_SCENE_FEEDBACK_LEASE_NS;
+			hrtimer_start(&scene_cap_timer, ns_to_ktime(scene_cap_deadline), HRTIMER_MODE_ABS);
+			scene_capped_policies |= BIT(i);
+		}
 		if (ceiling == cpu_ceilings[i])
 			continue;
 		error = freq_qos_update_request(&cpu_requests[i].max, ceiling);
@@ -1911,13 +1987,6 @@ static void apply_scene(struct work_struct *work)
 			break;
 		}
 		cpu_ceilings[i] = ceiling;
-		if (native) {
-			if (!scene_cap_deadline) {
-				scene_cap_deadline = boottime + FP_SCENE_FEEDBACK_LEASE_NS;
-				hrtimer_start(&scene_cap_timer, ns_to_ktime(scene_cap_deadline), HRTIMER_MODE_ABS);
-			}
-			scene_capped_policies |= BIT(i);
-		}
 	}
 	if (!scene_capped_policies && scene_cap_deadline) {
 		hrtimer_cancel(&scene_cap_timer);
@@ -1983,45 +2052,39 @@ out:
 static void game_switch(void *data, bool preempt, struct task_struct *previous,
 			struct task_struct *next, unsigned int prev_state)
 {
+	struct fp_game_cpu *cpus = READ_ONCE(game_cpus);
 	struct fp_game_cpu *sample;
-	unsigned long flags;
+	struct mm_struct *mm;
 	u64 runtime;
 
-	/* Called under rq->lock: arithmetic only, no workqueue/PMU/QoS calls. */
-	if (!READ_ONCE(game_active))
+	/* Lockless single-writer per-CPU accounting under rq->lock: never contend
+	 * on global frame_lock across 8 CPUs during game context switches.
+	 */
+	if (!READ_ONCE(game_active) || !cpus)
 		return;
-	sample = &game_cpus[raw_smp_processor_id()];
-	if (previous->mm != READ_ONCE(target_mm) && next->mm != READ_ONCE(target_mm) &&
-	    !READ_ONCE(sample->running))
+	mm = READ_ONCE(target_mm);
+	sample = &cpus[raw_smp_processor_id()];
+	if (previous->mm != mm && next->mm != mm && !sample->running_target)
 		return;
-	spin_lock_irqsave(&frame_lock, flags);
-	if (!game_cpus)
-		goto out;
-	sample = &game_cpus[raw_smp_processor_id()];
-	if (!game_active || applied_generation != generation) {
-		if (sample->running == previous)
-			sample->running = NULL;
-		goto out;
-	}
-	if (sample->running == previous) {
+	if (sample->running_target) {
 		runtime = READ_ONCE(previous->se.sum_exec_runtime);
 		if (runtime >= sample->running_runtime)
-			sample->runtime_ns += runtime - sample->running_runtime;
+			WRITE_ONCE(sample->runtime_ns,
+				   sample->runtime_ns + (runtime - sample->running_runtime));
+		sample->running_target = false;
 	}
-	sample->running = NULL;
-	if (next->mm == target_mm) {
+	if (next->mm == mm && READ_ONCE(applied_generation) == READ_ONCE(generation)) {
 		sample->running_runtime = READ_ONCE(next->se.sum_exec_runtime);
-		sample->running = next;
+		sample->running_target = true;
 	}
-	game_switches++;
-out:
-	spin_unlock_irqrestore(&frame_lock, flags);
+	WRITE_ONCE(sample->switches, sample->switches + 1);
 }
 
-/* config_lock and frame_lock held. Includes a running thread without a scan. */
+/* config_lock and frame_lock held. Reads lockless per-CPU totals. */
 static void sample_game_load(u64 now)
 {
 	u64 dt = game_sample_ns && now > game_sample_ns ? now - game_sample_ns : 0;
+	u64 total_switches = 0;
 	unsigned int i, cpu;
 
 	memset(cpu_loads, 0, sizeof(cpu_loads));
@@ -2030,16 +2093,10 @@ static void sample_game_load(u64 now)
 	for (i = 0; i < configuration.cpu_count; i++) {
 		for_each_possible_cpu(cpu) {
 			struct fp_game_cpu *sample = &game_cpus[cpu];
-			u64 runtime = sample->runtime_ns, delta;
+			u64 runtime = READ_ONCE(sample->runtime_ns), delta;
 
 			if (sample->policy_index != i + 1)
 				continue;
-			if (sample->running) {
-				u64 live = READ_ONCE(sample->running->se.sum_exec_runtime);
-
-				if (live >= sample->running_runtime)
-					runtime += live - sample->running_runtime;
-			}
 			delta = runtime >= sample->previous_ns ? runtime - sample->previous_ns : 0;
 			sample->previous_ns = runtime;
 			if (dt)
@@ -2047,6 +2104,9 @@ static void sample_game_load(u64 now)
 					(u32)mul_u64_u64_div_u64(min(delta, dt), 1000, dt));
 		}
 	}
+	for_each_possible_cpu(cpu)
+		total_switches += READ_ONCE(game_cpus[cpu].switches);
+	game_switches = total_switches;
 	game_sample_ns = now;
 }
 
@@ -2381,7 +2441,7 @@ static void apply_frame(struct work_struct *work)
 			u32 actual, policy_cpu;
 
 			if (!policy)
-				policy = cpufreq_cpu_get(cpu->cpu);
+				policy = fp_cpufreq_cluster_get(i);
 			if (!policy) {
 				error = -ENODEV;
 				goto failed;
@@ -2421,16 +2481,35 @@ static void apply_frame(struct work_struct *work)
 		goto publish;
 	for (i = 0; event_count && i < configuration.cpu_count; i++) {
 		struct cpufreq_policy *policy = cpu_requests[i].policy;
+		bool pin_min;
 
 		if (!policy)
-			policy = cpufreq_cpu_get(configuration.cpus[i].cpu);
+			policy = fp_cpufreq_cluster_get(i);
 		if (!policy) {
 			error = -ENODEV;
 			goto failed;
 		}
 		requested[i].max_khz = snap_game_ceiling(policy, targets[i], &bounds[i]);
-		requested[i].min_khz = fas_critical_mask & cpumask_bits(policy->related_cpus)[0] ?
-			requested[i].max_khz : bounds[i].min_khz;
+		/* If fas_critical_mask spans all clusters (e.g. unranked 0xff modal mask),
+		 * only pin FREQ_QOS_MIN on the cluster running render_cpu instead of
+		 * locking every cluster's minimum to max_khz.
+		 */
+		if (fas_critical_mask &&
+		    (fas_critical_mask & cpumask_bits(policy->related_cpus)[0])) {
+			u64 all_mask = 0;
+			unsigned int c;
+
+			for (c = 0; c < configuration.cpu_count; c++)
+				all_mask |= cpumask_bits(&cluster_masks[c])[0];
+			if (all_mask && (fas_critical_mask & all_mask) == all_mask)
+				pin_min = render_cpu >= 0 &&
+					  cpumask_test_cpu(render_cpu, policy->related_cpus);
+			else
+				pin_min = true;
+		} else {
+			pin_min = false;
+		}
+		requested[i].min_khz = pin_min ? requested[i].max_khz : bounds[i].min_khz;
 		if (!cpu_requests[i].policy)
 			cpufreq_cpu_put(policy);
 		if (!requested[i].max_khz) {
@@ -2499,12 +2578,27 @@ stale:
 	remove_requests();
 	goto arm;
 overflow:
-	error = -EOVERFLOW;
+	/* Recover cleanly from a transient FAS ring overflow instead of permanently
+	 * disabling frame_policy until reboot.
+	 */
+	spin_lock_irqsave(&frame_lock, flags);
+	fas_events.head = fas_events.count = 0;
+	fas_overflowed = false;
+	reset_fas_feedback();
+	spin_unlock_irqrestore(&frame_lock, flags);
+	last_error = -EOVERFLOW;
+	last_error_stage = "fas_queue_overflow";
+	goto arm;
 failed:
 	if (epoch != READ_ONCE(generation))
 		goto stale;
 	last_error = error;
-	last_error_stage = error == -EOVERFLOW ? "fas_queue_overflow" : "frame_frequency";
+	last_error_stage = "frame_frequency";
+	if (error == -ENODEV) {
+		/* Transient CPU hotplug: drop requests without permanently self-destructing. */
+		remove_requests();
+		goto arm;
+	}
 	stop_game();
 	remove_requests();
 	release_gpu_mode();
@@ -2623,12 +2717,17 @@ void frame_policy_scene(const char *package, bool off, bool game)
 
 void frame_policy_task_event(struct task_struct *task)
 {
+	static atomic64_t last_missing_retry = ATOMIC64_INIT(0);
 	unsigned long flags;
 	unsigned int i;
+	struct task_struct *cur_target;
 
 	if (!READ_ONCE(configured))
 		return;
-	if (READ_ONCE(game_active) && (READ_ONCE(task->flags) & PF_EXITING)) {
+	cur_target = READ_ONCE(target);
+	if (READ_ONCE(game_active) && cur_target &&
+	    task->group_leader == cur_target &&
+	    (READ_ONCE(task->flags) & PF_EXITING)) {
 		spin_lock_irqsave(&frame_lock, flags);
 		for (i = 0; i < FP_CALLS; i++)
 			if (calls[i].tid == task_pid_nr(task) &&
@@ -2643,8 +2742,16 @@ void frame_policy_task_event(struct task_struct *task)
 	}
 	if (!policy_wq || task != task->group_leader || !READ_ONCE(source_game))
 		return;
-	if (!READ_ONCE(target) || READ_ONCE(target) == task)
+	if (cur_target == task) {
 		queue_work(policy_wq, &control_work);
+	} else if (!cur_target) {
+		u64 now = ktime_get_mono_fast_ns();
+		u64 prev = atomic64_read(&last_missing_retry);
+
+		if (now - prev >= 250000000ULL &&
+		    atomic64_cmpxchg(&last_missing_retry, prev, now) == prev)
+			queue_work(policy_wq, &control_work);
+	}
 }
 
 static bool valid_limits(const struct fp_limits *limits)
@@ -3075,7 +3182,7 @@ static long policy_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		mutex_lock(&config_lock);
 		fp_scene_aux_status(&aux);
 		error = last_error ? last_error : aux.error ? aux.error : gpu_aux_error;
-		if (!error && cmd == FP_DISABLE) {
+		if (!error && cmd == FP_DISABLE && !configured) {
 			error = fp_scene_aux_clear();
 			if (!error)
 				fp_scene_gpu_aux_commit(NULL);
@@ -3237,7 +3344,7 @@ long frame_policy_try_prctl(int option, unsigned long arg2, unsigned long arg3,
 		return -ENOSYS;
 	if (current_user_ns() != &init_user_ns ||
 	    !uid_eq(current_euid(), GLOBAL_ROOT_UID) ||
-	    !capable(CAP_SYS_ADMIN))
+	    !ns_capable_noaudit(&init_user_ns, CAP_SYS_ADMIN))
 		return -ENOSYS;
 	if (!atomic_read(&policy_ready))
 		return -ENODEV;
@@ -3307,6 +3414,7 @@ static void __exit frame_policy_exit(void)
 	cancel_work_sync(&control_work);
 	cancel_work_sync(&frame_work);
 	cancel_work_sync(&scene_work);
+	cancel_delayed_work_sync(&scene_feedback_deadline);
 	cancel_delayed_work_sync(&expire_work);
 	destroy_workqueue(policy_wq);
 	policy_wq = NULL;

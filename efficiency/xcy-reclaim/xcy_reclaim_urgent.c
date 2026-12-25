@@ -6,11 +6,17 @@
  *                   = pss * (age + 360000) / (age + 600000)
  * Eliminates kernel-mode NEON / FPU state switches and -fno-lto.
  */
-#define XCY_URGENT_AGE_CAP 600000000000ULL
+#define XCY_URGENT_AGE_CAP 600000000ULL
+#define XCY_URGENT_PSS_CAP 0xffffffffULL
 
 static uint64_t clamp_age(uint64_t age)
 {
 	return age > XCY_URGENT_AGE_CAP ? XCY_URGENT_AGE_CAP : age;
+}
+
+static uint64_t clamp_pss(uint64_t pss)
+{
+	return pss > XCY_URGENT_PSS_CAP ? XCY_URGENT_PSS_CAP : pss;
 }
 
 static int score_greater(const struct xcy_reclaim_rank_entry *a,
@@ -18,8 +24,8 @@ static int score_greater(const struct xcy_reclaim_rank_entry *a,
 {
 	uint64_t age_a = clamp_age(a->age_ms);
 	uint64_t age_b = clamp_age(b->age_ms);
-	__uint128_t lhs = (__uint128_t)a->pss_kb * (age_a + 360000ULL) * (age_b + 600000ULL);
-	__uint128_t rhs = (__uint128_t)b->pss_kb * (age_b + 360000ULL) * (age_a + 600000ULL);
+	__uint128_t lhs = (__uint128_t)clamp_pss(a->pss_kb) * (age_a + 360000ULL) * (age_b + 600000ULL);
+	__uint128_t rhs = (__uint128_t)clamp_pss(b->pss_kb) * (age_b + 360000ULL) * (age_a + 600000ULL);
 
 	return lhs > rhs;
 }
@@ -29,8 +35,8 @@ static int score_at_least_90pct(const struct xcy_reclaim_rank_entry *item,
 {
 	uint64_t age_i = clamp_age(item->age_ms);
 	uint64_t age_m = clamp_age(max_item->age_ms);
-	__uint128_t lhs = (__uint128_t)10 * item->pss_kb * (age_i + 360000ULL) * (age_m + 600000ULL);
-	__uint128_t rhs = (__uint128_t)9 * max_item->pss_kb * (age_m + 360000ULL) * (age_i + 600000ULL);
+	__uint128_t lhs = (__uint128_t)10 * clamp_pss(item->pss_kb) * (age_i + 360000ULL) * (age_m + 600000ULL);
+	__uint128_t rhs = (__uint128_t)9 * clamp_pss(max_item->pss_kb) * (age_m + 360000ULL) * (age_i + 600000ULL);
 
 	return lhs >= rhs;
 }

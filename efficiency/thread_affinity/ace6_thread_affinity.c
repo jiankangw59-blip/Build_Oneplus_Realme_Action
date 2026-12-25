@@ -655,6 +655,20 @@ static void run_event(struct work_struct *work)
 		if (event->invalidate)
 			invalidate_proc_name(task_tgid_nr(event->task));
 		apply_task(event->task, event->parent, NULL);
+		/* Event-driven re-ranking: if a game spawns/renames a new thread
+		 * after loading-screen finalization, schedule a single re-evaluation
+		 * pass instead of polling.
+		 */
+		if (game_leader && game_finalized &&
+		    event->task->group_leader == game_leader &&
+		    event->task != game_rank[0] &&
+		    event->task != game_rank[1] &&
+		    event->task != game_rank[2]) {
+			game_finalized = false;
+			game_passes = GAME_SAMPLES > 4 ? GAME_SAMPLES - 4 : 0;
+			game_deadline = jiffies + GAME_GATE_TIMEOUT;
+			queue_delayed_work(affinity_wq, &game_work, msecs_to_jiffies(1500));
+		}
 	}
 	mutex_unlock(&policy_lock);
 	if (event->parent)
@@ -674,8 +688,26 @@ static void reap_exiting_leases_locked(void)
 		if (READ_ONCE(lease->task->flags) & PF_EXITING)
 			free_lease(lease);
 	}
-	if (game_leader && (READ_ONCE(game_leader->flags) & PF_EXITING))
+	if (game_leader && (READ_ONCE(game_leader->flags) & PF_EXITING)) {
 		stop_game();
+	} else if (game_leader) {
+		unsigned int rank;
+		bool rearm = false;
+
+		for (rank = 0; rank < ARRAY_SIZE(game_rank); rank++) {
+			if (game_rank[rank] &&
+			    (READ_ONCE(game_rank[rank]->flags) & PF_EXITING)) {
+				game_rank[rank] = NULL;
+				rearm = true;
+			}
+		}
+		if (rearm) {
+			game_finalized = false;
+			game_passes = 0;
+			game_deadline = jiffies + GAME_GATE_TIMEOUT;
+			queue_delayed_work(affinity_wq, &game_work, msecs_to_jiffies(1200));
+		}
+	}
 }
 
 static void reap_workfn(struct work_struct *work)
@@ -1223,7 +1255,7 @@ long ace6_affinity_try_prctl(int option, unsigned long arg2, unsigned long arg3,
 		return -ENOSYS;
 	if (current_user_ns() != &init_user_ns ||
 	    !uid_eq(current_euid(), GLOBAL_ROOT_UID) ||
-	    !capable(CAP_SYS_ADMIN))
+	    !ns_capable_noaudit(&init_user_ns, CAP_SYS_ADMIN))
 		return -ENOSYS;
 	if (!atomic_read(&affinity_ready))
 		return -ENODEV;

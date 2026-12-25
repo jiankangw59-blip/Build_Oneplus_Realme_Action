@@ -1,0 +1,442 @@
+diff --git a/include/linux/swap.h b/include/linux/swap.h
+--- a/include/linux/swap.h
++++ b/include/linux/swap.h
+@@ -744,5 +744,7 @@
+ }
+ #endif
+ 
++extern int vm_kcompressd;
++
+ #endif /* __KERNEL__*/
+ #endif /* _LINUX_SWAP_H */
+diff --git a/kernel/sysctl.c b/kernel/sysctl.c
+--- a/kernel/sysctl.c
++++ b/kernel/sysctl.c
+@@ -2046,6 +2046,9 @@
+ 	{ }
+ };
+ 
++int vm_kcompressd = 16;
++static int sysctl_kcompressd_max = 64;
++
+ static struct ctl_table vm_table[] = {
+ 	{
+ 		.procname	= "overcommit_memory",
+@@ -2095,6 +2098,15 @@
+ 		.proc_handler	= proc_dointvec_minmax,
+ 		.extra1		= SYSCTL_ZERO,
+ 		.extra2		= SYSCTL_TWO_HUNDRED,
++	},
++	{
++		.procname	= "kcompressd",
++		.data		= &vm_kcompressd,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= &sysctl_kcompressd_max,
+ 	},
+ #ifdef CONFIG_NUMA
+ 	{
+diff --git a/mm/swap.h b/mm/swap.h
+--- a/mm/swap.h
++++ b/mm/swap.h
+@@ -18,6 +18,12 @@
+ void swap_write_unplug(struct swap_iocb *sio);
+ int swap_writepage(struct page *page, struct writeback_control *wbc);
+ void __swap_writepage(struct page *page, struct writeback_control *wbc);
++void kcompressd_run(int nid);
++void kcompressd_stop(int nid);
++bool kcompressd_begin_batch(int nid, struct list_head *folio_list);
++bool kcompressd_take_enqueued(int nid, struct folio *folio);
++void kcompressd_drain_batch(int nid);
++void kcompressd_end_batch(int nid);
+ 
+ /* linux/mm/swap_state.c */
+ /* One swap address space for each 64M swap space */
+@@ -148,6 +154,12 @@
+ {
+ 	return 0;
+ }
++static inline void kcompressd_run(int nid) {}
++static inline void kcompressd_stop(int nid) {}
++static inline bool kcompressd_begin_batch(int nid, struct list_head *folio_list) { return false; }
++static inline bool kcompressd_take_enqueued(int nid, struct folio *folio) { return false; }
++static inline void kcompressd_drain_batch(int nid) {}
++static inline void kcompressd_end_batch(int nid) {}
+ #endif /* CONFIG_SWAP */
+ 
+ #endif /* _MM_SWAP_H */
+diff --git a/mm/page_io.c b/mm/page_io.c
+--- a/mm/page_io.c
++++ b/mm/page_io.c
+@@ -25,6 +25,9 @@
+ #include <linux/sched/task.h>
+ #include <linux/delayacct.h>
+ #include <linux/zswap.h>
++#include <linux/cpumask.h>
++#include <linux/kthread.h>
++#include <linux/wait.h>
+ #include "swap.h"
+ 
+ #undef CREATE_TRACE_POINTS
+@@ -179,6 +182,249 @@
+  * We may have stale swap cache pages in memory: notice
+  * them here and get rid of the unnecessary final write.
+  */
++/*
++ * Event-driven in-batch pipelined kcompressd for synchronous ZRAM + MGLRU.
++ *
++ * Design goals:
++ * - Zero KMI footprint (private per-node table, does not touch pg_data_t).
++ * - Adaptive gate: small batches (< KCOMPRESS_MIN_BATCH) stay inline on kswapd
++ *   with zero extra core wakeup or cache bounce.
++ * - Large batches overlap kswapd rmap/unmap with asynchronous compression and
++ *   join at the end of shrink_folio_list() via event-driven wait_event(),
++ *   preserving native 1-pass MGLRU reclaim and exact nr_reclaimed accounting.
++ * - Non-freezable passive worker + mandatory batch-end drain eliminates
++ *   suspend freezer deadlocks on locked swapcache folios.
++ */
++#define KCOMPRESS_RING_SIZE	64U
++#define KCOMPRESS_RING_MASK	(KCOMPRESS_RING_SIZE - 1U)
++#define KCOMPRESS_MIN_BATCH	8U
++
++struct kcompress_node {
++	struct task_struct *thread;
++	wait_queue_head_t work_wq;
++	wait_queue_head_t done_wq;
++	spinlock_t lock;
++	struct folio *ring[KCOMPRESS_RING_SIZE];
++	unsigned int head;
++	unsigned int tail;
++	atomic_t inflight;
++	bool initialized;
++	bool batch_active;
++	struct folio *last_enqueued;
++};
++
++static struct kcompress_node kcompress_nodes[MAX_NUMNODES];
++
++static inline void kcompressd_do_swapout(struct folio *folio)
++{
++	struct writeback_control wbc = {
++		.sync_mode = WB_SYNC_NONE,
++		.nr_to_write = SWAP_CLUSTER_MAX,
++		.range_start = 0,
++		.range_end = LLONG_MAX,
++		.for_reclaim = 1,
++	};
++
++	if (zswap_store(folio)) {
++		folio_start_writeback(folio);
++		folio_unlock(folio);
++		folio_end_writeback(folio);
++	} else {
++		__swap_writepage(&folio->page, &wbc);
++	}
++	folio_put(folio);
++}
++
++static bool kcompressd_has_work(struct kcompress_node *kc)
++{
++	unsigned long flags;
++	bool pending;
++
++	spin_lock_irqsave(&kc->lock, flags);
++	pending = kc->tail != kc->head;
++	spin_unlock_irqrestore(&kc->lock, flags);
++	return pending;
++}
++
++static struct folio *kcompressd_pop(struct kcompress_node *kc)
++{
++	unsigned long flags;
++	struct folio *folio = NULL;
++
++	spin_lock_irqsave(&kc->lock, flags);
++	if (kc->tail != kc->head) {
++		folio = kc->ring[kc->head & KCOMPRESS_RING_MASK];
++		kc->head++;
++	}
++	spin_unlock_irqrestore(&kc->lock, flags);
++	return folio;
++}
++
++static int kcompressd_fn(void *data)
++{
++	struct kcompress_node *kc = data;
++	struct folio *folio;
++	cpumask_t allowed;
++	unsigned int cpu;
++
++	current->flags |= PF_MEMALLOC | PF_KSWAPD;
++	set_user_nice(current, 5);
++	cpumask_clear(&allowed);
++	for_each_possible_cpu(cpu)
++		if (cpu < 6)
++			cpumask_set_cpu(cpu, &allowed);
++	if (!cpumask_empty(&allowed))
++		set_cpus_allowed_ptr(current, &allowed);
++
++	while (!kthread_should_stop()) {
++		wait_event(kc->work_wq,
++			   kcompressd_has_work(kc) || kthread_should_stop());
++		while ((folio = kcompressd_pop(kc)) != NULL) {
++			kcompressd_do_swapout(folio);
++			if (atomic_dec_and_test(&kc->inflight))
++				wake_up(&kc->done_wq);
++		}
++	}
++	return 0;
++}
++
++void kcompressd_run(int nid)
++{
++	struct kcompress_node *kc;
++	struct task_struct *t;
++
++	if (nid < 0 || nid >= MAX_NUMNODES)
++		return;
++	kc = &kcompress_nodes[nid];
++	if (!kc->initialized) {
++		init_waitqueue_head(&kc->work_wq);
++		init_waitqueue_head(&kc->done_wq);
++		spin_lock_init(&kc->lock);
++		atomic_set(&kc->inflight, 0);
++		kc->initialized = true;
++	}
++	if (READ_ONCE(kc->thread))
++		return;
++	t = kthread_run(kcompressd_fn, kc, "kcompressd%d", nid);
++	if (IS_ERR(t)) {
++		pr_warn("kcompressd: failed to start on node %d (%ld)\n",
++			nid, PTR_ERR(t));
++		return;
++	}
++	WRITE_ONCE(kc->thread, t);
++}
++
++void kcompressd_stop(int nid)
++{
++	struct kcompress_node *kc;
++	struct task_struct *t;
++
++	if (nid < 0 || nid >= MAX_NUMNODES)
++		return;
++	kc = &kcompress_nodes[nid];
++	t = xchg(&kc->thread, NULL);
++	if (t) {
++		wake_up(&kc->work_wq);
++		kthread_stop(t);
++	}
++}
++
++bool kcompressd_begin_batch(int nid, struct list_head *folio_list)
++{
++	struct kcompress_node *kc;
++	struct list_head *pos;
++	unsigned int count = 0;
++
++	if (!current_is_kswapd() || nid < 0 || nid >= MAX_NUMNODES)
++		return false;
++	kc = &kcompress_nodes[nid];
++	kc->last_enqueued = NULL;
++	if (!READ_ONCE(vm_kcompressd) || !READ_ONCE(kc->thread)) {
++		kc->batch_active = false;
++		return false;
++	}
++	list_for_each(pos, folio_list) {
++		if (++count >= KCOMPRESS_MIN_BATCH)
++			break;
++	}
++	kc->batch_active = (count >= KCOMPRESS_MIN_BATCH);
++	return kc->batch_active;
++}
++
++bool kcompressd_take_enqueued(int nid, struct folio *folio)
++{
++	struct kcompress_node *kc;
++
++	if (nid < 0 || nid >= MAX_NUMNODES)
++		return false;
++	kc = &kcompress_nodes[nid];
++	if (kc->last_enqueued == folio) {
++		kc->last_enqueued = NULL;
++		return true;
++	}
++	return false;
++}
++
++void kcompressd_drain_batch(int nid)
++{
++	struct kcompress_node *kc;
++
++	if (nid < 0 || nid >= MAX_NUMNODES)
++		return;
++	kc = &kcompress_nodes[nid];
++	if (atomic_read(&kc->inflight) > 0)
++		wait_event(kc->done_wq, atomic_read(&kc->inflight) == 0);
++}
++
++void kcompressd_end_batch(int nid)
++{
++	struct kcompress_node *kc;
++
++	if (nid < 0 || nid >= MAX_NUMNODES)
++		return;
++	kc = &kcompress_nodes[nid];
++	kc->batch_active = false;
++	kc->last_enqueued = NULL;
++	if (atomic_read(&kc->inflight) > 0)
++		wait_event(kc->done_wq, atomic_read(&kc->inflight) == 0);
++}
++
++static bool kcompressd_enqueue(struct folio *folio)
++{
++	int nid = numa_node_id();
++	struct kcompress_node *kc;
++	unsigned int limit = READ_ONCE(vm_kcompressd);
++	unsigned long flags;
++	bool queued = false;
++
++	if (!current_is_kswapd() || !limit || nid < 0 || nid >= MAX_NUMNODES)
++		return false;
++	kc = &kcompress_nodes[nid];
++	if (!kc->batch_active || !READ_ONCE(kc->thread))
++		return false;
++	if (!folio_test_anon(folio) || folio_test_large(folio))
++		return false;
++	if (!data_race(swp_swap_info(folio->swap)->flags & SWP_SYNCHRONOUS_IO))
++		return false;
++	if (limit >= KCOMPRESS_RING_SIZE)
++		limit = KCOMPRESS_RING_SIZE - 1U;
++
++	spin_lock_irqsave(&kc->lock, flags);
++	if ((unsigned int)(kc->tail - kc->head) < limit) {
++		folio_get(folio);
++		kc->ring[kc->tail & KCOMPRESS_RING_MASK] = folio;
++		kc->tail++;
++		atomic_inc(&kc->inflight);
++		kc->last_enqueued = folio;
++		queued = true;
++	}
++	spin_unlock_irqrestore(&kc->lock, flags);
++
++	if (queued)
++		wake_up(&kc->work_wq);
++	return queued;
++}
++
+ int swap_writepage(struct page *page, struct writeback_control *wbc)
+ {
+ 	struct folio *folio = page_folio(page);
+@@ -198,6 +444,8 @@
+ 		folio_unlock(folio);
+ 		return ret;
+ 	}
++	if (kcompressd_enqueue(folio))
++		return 0;
+ 	if (zswap_store(folio)) {
+ 		folio_start_writeback(folio);
+ 		folio_unlock(folio);
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -1781,14 +1781,17 @@
+ 	LIST_HEAD(ret_folios);
+ 	LIST_HEAD(free_folios);
+ 	LIST_HEAD(demote_folios);
++	LIST_HEAD(async_folios);
+ 	unsigned int nr_reclaimed = 0;
+ 	unsigned int pgactivate = 0;
+ 	bool do_demote_pass;
++	bool use_kcompressd;
+ 	struct swap_iocb *plug = NULL;
+ 
+ 	memset(stat, 0, sizeof(*stat));
+ 	cond_resched();
+ 	do_demote_pass = can_demote(pgdat->node_id, sc);
++	use_kcompressd = kcompressd_begin_batch(pgdat->node_id, folio_list);
+ 
+ retry:
+ 	while (!list_empty(folio_list)) {
+@@ -2134,6 +2137,11 @@
+ 			case PAGE_SUCCESS:
+ 				stat->nr_pageout += nr_pages;
+ 
++				if (use_kcompressd &&
++				    kcompressd_take_enqueued(pgdat->node_id, folio)) {
++					list_add(&folio->lru, &async_folios);
++					continue;
++				}
+ 				if (folio_test_writeback(folio))
+ 					goto keep;
+ 				if (folio_test_dirty(folio))
+@@ -2267,6 +2275,41 @@
+ 	}
+ 	/* 'folio_list' is always empty here */
+ 
++	if (!list_empty(&async_folios)) {
++		kcompressd_drain_batch(pgdat->node_id);
++		while (!list_empty(&async_folios)) {
++			struct folio *folio = lru_to_folio(&async_folios);
++			struct address_space *mapping;
++			unsigned int nr_pages = folio_nr_pages(folio);
++
++			list_del(&folio->lru);
++			if (folio_test_writeback(folio) || folio_test_dirty(folio) ||
++			    !folio_trylock(folio)) {
++				list_add(&folio->lru, &ret_folios);
++				continue;
++			}
++			if (folio_test_dirty(folio) || folio_test_writeback(folio)) {
++				folio_unlock(folio);
++				list_add(&folio->lru, &ret_folios);
++				continue;
++			}
++			mapping = folio_mapping(folio);
++			if (!mapping || !__remove_mapping(mapping, folio, true,
++							  sc->target_mem_cgroup)) {
++				folio_unlock(folio);
++				list_add(&folio->lru, &ret_folios);
++				continue;
++			}
++			folio_unlock(folio);
++			nr_reclaimed += nr_pages;
++			trace_android_vh_folio_trylock_clear(folio);
++			if (unlikely(folio_test_large(folio)))
++				destroy_large_folio(folio);
++			else
++				list_add(&folio->lru, &free_folios);
++		}
++	}
++
+ 	/* Migrate folios selected for demotion */
+ 	nr_reclaimed += demote_folio_list(&demote_folios, pgdat);
+ 	/* Folios that could not be demoted are still in @demote_folios */
+@@ -2305,6 +2348,8 @@
+ 	list_splice(&ret_folios, folio_list);
+ 	count_vm_events(PGACTIVATE, pgactivate);
+ 
++	if (use_kcompressd)
++		kcompressd_end_batch(pgdat->node_id);
+ 	if (plug)
+ 		swap_write_unplug(plug);
+ 	return nr_reclaimed;
+@@ -8221,6 +8266,8 @@
+ 			BUG_ON(system_state < SYSTEM_RUNNING);
+ 			pr_err("Failed to start kswapd on node %d\n", nid);
+ 			pgdat->kswapd = NULL;
++		} else {
++			kcompressd_run(nid);
+ 		}
+ 	}
+ 	pgdat_kswapd_unlock(pgdat);
+@@ -8241,6 +8288,7 @@
+ 		kthread_stop(kswapd);
+ 		pgdat->kswapd = NULL;
+ 	}
++	kcompressd_stop(nid);
+ 	pgdat_kswapd_unlock(pgdat);
+ }
+ 

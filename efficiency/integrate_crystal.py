@@ -90,6 +90,29 @@ ZMS_BIO_BASE_DRIVER = ("8d4a8ab7030c8a13c512bc5ab502d1f135d4ebaf1c8834c62ab94c41
 ZMS_BIO_COMBINED_DRIVER = (STATS_PLATFORM_DRIVER_SHA256,
                            "2a8dfb3821174e1e7dcdf5f383867553d18e77b19d3a2f7ff1df14849f0d8079")
 
+ZMS_OPT_PATCH = "zms-noio-gc-pack.patch"
+ZMS_OPT_PATCH_SHA256 = "4c558b37a7d5adc7ca087d590634ebbe4d57c02824238ceaacff8e20a1897bde"
+ZMS_OPT_SOURCES = {
+    DRIVER + "/zram_drv.c": (ZMS_BIO_COMBINED_DRIVER[1],
+                             "b106b809cdc3963616af75d461dceb03b688327bed936dad61f5083254ab2c7b"),
+    DRIVER + "/zms.c": (ZMS_BIO_SOURCES[DRIVER + "/zms.c"][1],
+                        "1919c1d84b747fee750a5212c9e0416402537340e2a358cb4b530ae074c35729"),
+}
+
+
+def zms_opt_patch_policy():
+    raw = (HERE / ZMS_OPT_PATCH).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != ZMS_OPT_PATCH_SHA256:
+        raise RuntimeError("ZMS optimization overlay patch digest differs")
+    text = raw.decode("utf-8")
+    old = re.findall(r"^--- a/(.+)$", text, re.M)
+    new = re.findall(r"^\+\+\+ b/(.+)$", text, re.M)
+    if old != list(ZMS_OPT_SOURCES) or new != old:
+        raise RuntimeError("ZMS optimization overlay patch destinations differ")
+    return {"patch_file": ZMS_OPT_PATCH, "patch_sha256": ZMS_OPT_PATCH_SHA256, "fuzz": 0,
+            "files": {name: {"before_sha256": before, "patched_sha256": after}
+                      for name, (before, after) in ZMS_OPT_SOURCES.items()}}
+
 
 def zms_bio_patch_policy(profile):
     driver = ZMS_BIO_COMBINED_DRIVER if profile in COMBINED_PROFILES else ZMS_BIO_BASE_DRIVER
@@ -268,8 +291,10 @@ def integrity_installed_hashes(profile):
         integrity = integrity_patch_policy()
         return {**hashes, integrity["source_file"]: integrity["patched_sha256"]}
     stats = stats_patch_policy()
+    opt = zms_opt_patch_policy()
+    opt_hashes = {name: values["patched_sha256"] for name, values in opt["files"].items()}
     return {**{name: values["after_stats_sha256"] for name, values in stats["files"].items()},
-            **hashes}
+            **hashes, **opt_hashes}
 
 
 def stage2_profiles(profile):
@@ -455,6 +480,18 @@ def integrate(kernel, report, profile="crystal"):
         if hashlib.sha256(raw).hexdigest() != bio_policy["files"][name]["patched_sha256"]:
             raise RuntimeError("ZMS backing BIO result differs: " + name)
     pending.update(bio_patched)
+
+    if profile in COMBINED_PROFILES:
+        opt_policy = zms_opt_patch_policy()
+        opt_sources = {name: pending[name] for name in opt_policy["files"]}
+        for name, raw in opt_sources.items():
+            if hashlib.sha256(raw).hexdigest() != opt_policy["files"][name]["before_sha256"]:
+                raise RuntimeError("Unreviewed ZMS optimization input: " + name)
+        opt_patched = apply_reviewed_overlay(opt_sources, opt_policy, kernel)
+        for name, raw in opt_patched.items():
+            if hashlib.sha256(raw).hexdigest() != opt_policy["files"][name]["patched_sha256"]:
+                raise RuntimeError("ZMS optimization result differs: " + name)
+        pending.update(opt_patched)
 
     # Keep the native comparison and the two explicit SDDC variants distinct,
     # including after a later config merge. No host reconstruction is imported.

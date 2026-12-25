@@ -1,0 +1,19 @@
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -1245,6 +1245,7 @@
+ 				}
+ 			}
+ 			(page + i)->flags &= ~PAGE_FLAGS_CHECK_AT_PREP;
++			(page + i)->private = 0;
+ 			trace_android_vh_mm_free_page(page + i);
+ 		}
+ 	}
+@@ -1261,6 +1262,7 @@
+ 
+ 	page_cpupid_reset_last(page);
+ 	page->flags &= ~PAGE_FLAGS_CHECK_AT_PREP;
++	page->private = 0;
+ 	trace_android_vh_mm_free_page(page);
+ 	reset_page_owner(page, order);
+ 	free_page_pinner(page, order);

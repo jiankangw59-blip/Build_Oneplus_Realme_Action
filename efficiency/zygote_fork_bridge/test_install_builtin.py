@@ -94,6 +94,7 @@ static int show_smaps_rollup(struct seq_file *m, void *v)
 static ssize_t pagemap_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
 {
 \t\tret = walk_page_range(mm, start_vaddr, end, &pagemap_ops, &pm);
+\t\tmmap_read_unlock(mm);
 \treturn ret;
 }
 
@@ -112,11 +113,22 @@ MOCK_BASE_C = """// SPDX-License-Identifier: GPL-2.0
 #include <linux/fs.h>
 #include "internal.h"
 
+static struct dentry *proc_map_files_lookup(struct inode *dir,
+\t\tstruct dentry *dentry, unsigned int flags)
+{
+\tvma = find_exact_vma(mm, vm_start, vm_end);
+\tif (!vma)
+\t\tgoto out_no_vma;
+out_no_vma:
+\treturn NULL;
+}
+
 static int proc_map_files_readdir(struct file *file, struct dir_context *ctx)
 {
 \tfor_each_vma(vmi, vma) {
 \t\tif (!vma->vm_file)
 \t\t\tcontinue;
+\t\tp->end = VMA_PAD_START(vma);
 \t\tpos++;
 \t}
 \treturn 0;
@@ -157,8 +169,9 @@ def test_tree(sublevel: str, use_vma_pad: bool = True) -> None:
             MOCK_PCT_C, encoding="utf-8"
         )
         tm_src = MOCK_TASK_MMU_C if use_vma_pad else MOCK_TASK_MMU_C.replace("VMA_PAD_START(vma)", "vma->vm_end")
+        base_src = MOCK_BASE_C if use_vma_pad else MOCK_BASE_C.replace("VMA_PAD_START(vma)", "vma->vm_end")
         (root / "fs" / "proc" / "task_mmu.c").write_text(tm_src, encoding="utf-8")
-        (root / "fs" / "proc" / "base.c").write_text(MOCK_BASE_C, encoding="utf-8")
+        (root / "fs" / "proc" / "base.c").write_text(base_src, encoding="utf-8")
         (root / "mm" / "mprotect.c").write_text(MOCK_MPROTECT_C, encoding="utf-8")
 
         # First install
@@ -182,9 +195,10 @@ def test_tree(sublevel: str, use_vma_pad: bool = True) -> None:
         assert mk_after_1.count(KBUILD_LINE) == 1
         assert tm_after_1.count("#include <linux/zfb_cloak.h>") == 1
         assert tm_after_1.count("zfb_vma_coalesced_end(") == 2
-        assert tm_after_1.count("zfb_addr_is_cloaked(") == 1
+        assert tm_after_1.count("zfb_cloak_mask_pagemap(") == 1
         assert base_after_1.count("#include <linux/zfb_cloak.h>") == 1
-        assert base_after_1.count("zfb_vma_is_cloaked(mm, vma)") == 1
+        assert base_after_1.count("zfb_vma_is_cloaked(mm, vma)") == 2
+        assert base_after_1.count("zfb_vma_coalesced_end(") == 2
         assert mp_after_1.count("int zfb_do_mprotect(") == 1
         # Stock posix-cpu-timers.c must remain completely unmodified
         assert pct_after_1 == MOCK_PCT_C

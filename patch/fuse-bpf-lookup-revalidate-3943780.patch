@@ -42,7 +42,7 @@ diff --git a/fs/fuse/backing.c b/fs/fuse/backing.c
 index 1862f27..e64f795 100644
 --- a/fs/fuse/backing.c
 +++ b/fs/fuse/backing.c
-@@ -2516,3 +2516,70 @@ ssize_t fuse_bpf_simple_request(struct fuse_mount *fm, struct fuse_bpf_args *bpf
+@@ -2516,3 +2516,72 @@ ssize_t fuse_bpf_simple_request(struct fuse_mount *fm, struct fuse_bpf_args *bpf
  		};
  	return res;
  }
@@ -111,6 +111,8 @@ index 1862f27..e64f795 100644
 +						  out);
 +	if (feb->backing_file)
 +		fput(feb->backing_file);
++	if (fa->error_in)
++		return ERR_PTR(fa->error_in);
 +	return NULL;
 +}
 diff --git a/fs/fuse/dir.c b/fs/fuse/dir.c

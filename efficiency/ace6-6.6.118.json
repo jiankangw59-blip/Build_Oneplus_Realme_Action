@@ -10,13 +10,23 @@
     },
     "patches/e0291b601733f5c4532502fa146aa333b3d5f209.patch": {
       "file": "patches/f2fs-gc-cpu-idle-6.6.118.patch",
-      "sha256": "84a90e304b0c8e7fd76c2150edffbdc94103b754f53306bb68932b7b2b0c1f31",
-      "adaptation": "Set SCHED_IDLE at the 6.6.118 F2FS GC thread start."
+      "sha256": "70b475f126fa428969fd9ee6f147b10bffbd00fa8fb82c26c329874f470e38b2",
+      "adaptation": "Set SCHED_IDLE via sched_setscheduler_nocheck at the 6.6.118 F2FS GC thread start."
     },
     "patches/2900e738109db0b1c6105eca24daf4d48869a9cb.patch": {
       "file": "patches/bbrv3-6.6.118.patch",
-      "sha256": "70c192ef0ed0087f57e28324e7af3447362f1e4e3d8e5afe17d5236df4e3566b",
-      "adaptation": "Use the original 6.6.118 BBRv3 port from the reviewed series."
+      "sha256": "7cb1300acb26556f40d85d5737292bd888f1550c431087e0295576eb06c7a2f8",
+      "adaptation": "6.6.118 BBRv3 with TCP_CONG_EXT_OPS guard for extended ops and bbr_release cleanup."
+    },
+    "patches/0e5caf7dd7342831008bfe6bf986a96a2293d6e8.patch": {
+      "file": "patches/page-alloc-clear-private-6.6.118.patch",
+      "sha256": "b821c49cc949617ccc32c949c09637b9c00a35ee36c5186c07a195ee57277c21",
+      "adaptation": "Clear page->private on both head and high-order tail pages in 6.6.118 free_pages_prepare()."
+    },
+    "patches/kcompressd-6.6.89.patch": {
+      "file": "patches/kcompressd-6.6.118.patch",
+      "sha256": "21c716b42253c475fa94b4ec6888759c354eb5697cc666201dd3ef3529d8a9a4",
+      "adaptation": "Event-driven in-batch pipelined kcompressd with batch-end join, 8-page adaptive threshold, non-freezable worker, and zero pg_data_t KMI touch."
     },
     "patches/le9uo-6.6.89.patch": {
       "file": "patches/le9uo-6.6.118.patch",

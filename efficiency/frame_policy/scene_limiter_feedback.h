@@ -56,6 +56,7 @@ static inline void fp_scene_limiter_pulse_trigger(struct fp_scene_limiter_pulse 
 struct fp_scene_limiter_gesture {
 	u32 origin[2];
 	u32 position[2];
+	bool has_origin[2];
 	bool edge;
 	bool moved;
 	bool boosting;
@@ -70,20 +71,21 @@ static inline bool fp_scene_limiter_gesture_axis(struct fp_scene_limiter_gesture
 {
 	u32 short_axis = max_x < max_y ? max_x : max_y;
 	u32 threshold = (u64)short_axis * 6 / 100;
-	u32 origin, delta_x, delta_y;
+	u32 delta_x, delta_y;
 
 	if (axis > 1 || !threshold)
 		return false;
 	gesture->position[axis] = coordinate;
-	origin = gesture->origin[axis];
-	if (!origin) {
-		u32 x, y;
-
+	if (!gesture->has_origin[axis]) {
 		gesture->origin[axis] = coordinate;
-		x = gesture->origin[0];
-		y = gesture->origin[1];
-		gesture->edge = x && y && (x < threshold || x > max_x - threshold ||
-					  y < threshold || y > max_y - threshold);
+		gesture->has_origin[axis] = true;
+		if (gesture->has_origin[0] && gesture->has_origin[1]) {
+			u32 x = gesture->origin[0];
+			u32 y = gesture->origin[1];
+
+			gesture->edge = (x < threshold || x > max_x - threshold ||
+					 y < threshold || y > max_y - threshold);
+		}
 		return false;
 	}
 	if (contacts != 1) {

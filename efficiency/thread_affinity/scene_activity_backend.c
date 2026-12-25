@@ -324,6 +324,7 @@ static void activity_disconnect(struct input_handle *handle)
 
 			list_for_each_entry(cand, &activity_handles, node) {
 				if (cand->ready && cand->max_x && cand->max_y) {
+					cand->report_slot = input_abs_get_val(cand->handle.dev, ABS_MT_SLOT);
 					feedback_panel = cand;
 					break;
 				}

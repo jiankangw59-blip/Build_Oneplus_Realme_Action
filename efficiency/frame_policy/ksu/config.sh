@@ -67,11 +67,13 @@ apply_dir() {
     fi
     [ "$(getprop ro.product.model)" = PLQ110 ] || { fail '设备型号不匹配'; return 1; }
     "$controller" probe >/dev/null 2>&1 || { fail '当前内核没有原生帧调度接口'; return 1; }
-    library=$(sha256sum /system/lib64/libgui.so)
-    [ "${library%% *}" = "$(cat "$module/defaults/libgui.sha256")" ] || {
-        fail '系统版本已变化，请更新配置包'; return 1;
-    }
     native=$("$controller" status) || return 1
+    if ! printf '%s\n' "$native" | grep -q 'features=.*game_frames_binder'; then
+        library=$(sha256sum /system/lib64/libgui.so)
+        [ "${library%% *}" = "$(cat "$module/defaults/libgui.sha256")" ] || {
+            fail '系统版本已变化，请更新配置包'; return 1;
+        }
+    fi
     flags=$(od -An -tu1 -j4 -N1 "$chosen/config.bin")
     if [ "$((flags & 2))" != 0 ] && ! printf '%s\n' "$native" | grep -q 'features=.*gpu_file_credentials'; then
         fail '当前内核未包含 GPU 权限修复，请先关闭 gpu'; return 1

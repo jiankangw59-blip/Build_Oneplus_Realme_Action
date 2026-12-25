@@ -103,6 +103,16 @@ static void xcy_observe(struct xcy_reclaim_runtime *runtime)
 	if (!xcy_reclaim_policy_active()) {
 		if (runtime->pending)
 			xcy_retire_pending(runtime, false);
+		/* Reset transient in-flight phase so re-enabling under persistent
+		 * CRITICAL pressure cannot wedge forever in ACTION_PENDING.
+		 */
+		runtime->policy.phase = XCY_SYSTEM_RECLAIM_IDLE;
+		runtime->policy.pending_pressure = XCY_SYSTEM_PRESSURE_HEALTHY;
+		runtime->policy.deadline_ms = 0;
+		runtime->policy.critical_reclaim_handled = 0;
+		runtime->policy.critical_reclaim_rounds = 0;
+		runtime->policy.episode_actions = 0;
+		runtime->idle_retries = 0;
 		cancel_delayed_work(&runtime->deadline);
 		goto out;
 	}
@@ -218,7 +228,17 @@ static void xcy_finish_request(struct xcy_reclaim_runtime *runtime, enum xcy_rec
 	runtime->pending = 0;
 	if (outcome == XCY_RECLAIM_ACTION_SENT) {
 		runtime->idle_retries = 0;
-		xcy_reclaim_complete_batch(&runtime->policy, now);
+		if (xcy_system_ram_deficit(totalram_pages(), si_mem_available()) == 0) {
+			/* Pure ZRAM-congestion relief (RAM >= 12%): enforce 30s RATE_WAIT
+			 * instead of 3s OBSERVING loop to avoid cascading background kills.
+			 */
+			runtime->policy.phase = XCY_SYSTEM_RECLAIM_RATE_WAIT;
+			runtime->policy.episode_actions = 0;
+			xcy_system_reclaim_set_deadline(&runtime->policy, now,
+							XCY_SYSTEM_RECLAIM_EPISODE_GAP_MS);
+		} else {
+			xcy_reclaim_complete_batch(&runtime->policy, now);
+		}
 	} else {
 		xcy_retry_later(runtime, now);
 	}

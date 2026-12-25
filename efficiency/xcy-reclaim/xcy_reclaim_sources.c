@@ -165,7 +165,9 @@ static void xcy_scene_changed(const struct xcy_reclaim_protection_frame *frame)
 
 	mutex_lock(&source_lock);
 	if (!frame) {
-		xcy_clear_history();
+		/* Preserve per-app background_since/last_used across transient
+		 * Scene read hiccups; only invalidate the freshness window.
+		 */
 		scene_observed_ms = 0;
 		scene_valid_ms = 0;
 		mutex_unlock(&source_lock);
@@ -314,7 +316,7 @@ static void xcy_sources_observe(const xcy_memory_snapshot_t *snapshot, const str
 		visible = (row->seen == observations && row->visible) || row->scene_visible ||
 			(process->importance > 0 && process->importance <= 200) ||
 			(process->procstate >= 0 && process->procstate <= 6);
-		if (new_row && !visible && process->importance >= 400 && process->procstate >= 15) {
+		if (new_row && !visible && process->importance >= 300 && process->procstate >= 7) {
 			u64 seen_ms = xcy_lookup_recent_scene(process->pkg);
 
 			if (seen_ms && seen_ms <= now) {

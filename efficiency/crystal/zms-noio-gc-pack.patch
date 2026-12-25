@@ -1,0 +1,147 @@
+diff --git a/drivers/crystalfrostwork/crystal_hybridswap/zram_drv.c b/drivers/crystalfrostwork/crystal_hybridswap/zram_drv.c
+--- a/drivers/crystalfrostwork/crystal_hybridswap/zram_drv.c
++++ b/drivers/crystalfrostwork/crystal_hybridswap/zram_drv.c
+@@ -34,6 +34,7 @@
+ #include <linux/backing-dev.h>
+ #include <linux/string.h>
+ #include <linux/vmalloc.h>
++#include <linux/sched/mm.h>
+ #include <linux/err.h>
+ #include <linux/wait_bit.h>
+ #include <linux/idr.h>
+@@ -1281,7 +1282,7 @@
+ #define ZRAM_ZMS_WB_MIN_FREE_BLOCKS \
+ 	(ZRAM_WB_BATCH_MAX * ZMS_MAX_PAGES_PER_ZSPAGE)
+ #define ZRAM_AUTO_WB_COLD_AGE_MS	60000ULL
+-#define ZRAM_ZMS_GC_PERIODIC_INTERVAL	(15 * HZ)
++#define ZRAM_ZMS_GC_PERIODIC_INTERVAL	(120 * HZ)
+ #define ZRAM_ZMS_GC_MIN_USED_BLOCKS	128UL
+ #define ZRAM_ZMS_GC_PARTIAL_PCT		5UL
+ #define ZRAM_ZMS_GC_CACHED_BLOCKS	1024UL
+@@ -1371,14 +1372,14 @@
+ 	if (crystal_hybridswap_system_sleeping())
+ 		return 0;
+ 
+-	if (!crystal_battery_charging())
+-		return 0;
+-
+ 	ret = zms_get_stats(zram->zms, &stats);
+ 	if (ret)
+ 		return ret;
+ 
+ 	if (!zram_zms_gc_should_run(&stats))
++		return 0;
++
++	if (!crystal_battery_charging())
+ 		return 0;
+ 
+ 	if (stats.dirty_blocks) {
+@@ -4432,7 +4433,12 @@
+ 	if (WARN_ON_ONCE(payload_bytes > ZRAM_ZMS_PREFETCH_MAX * PAGE_SIZE))
+ 		return -EINVAL;
+ 
+-	payload_buf = kvmalloc(payload_bytes, GFP_NOIO);
++	{
++		unsigned int noio_flag = memalloc_noio_save();
++
++		payload_buf = kvmalloc(payload_bytes, GFP_KERNEL);
++		memalloc_noio_restore(noio_flag);
++	}
+ 	if (!payload_buf) {
+ 		atomic64_inc(&zram->stats.prefetch_payload_buffer_failures);
+ 		return -ENOMEM;
+@@ -5330,8 +5336,10 @@
+ 	 * skipping this logical block is appropriate here.
+ 	 */
+ 	if (offset) {
+-		if (n <= (PAGE_SIZE - offset))
++		if (n <= (PAGE_SIZE - offset)) {
++			bio_endio(bio);
+ 			return;
++		}
+ 
+ 		n -= (PAGE_SIZE - offset);
+ 		index++;
+diff --git a/drivers/crystalfrostwork/crystal_hybridswap/zms.c b/drivers/crystalfrostwork/crystal_hybridswap/zms.c
+--- a/drivers/crystalfrostwork/crystal_hybridswap/zms.c
++++ b/drivers/crystalfrostwork/crystal_hybridswap/zms.c
+@@ -25,6 +25,7 @@
+ #include <linux/sizes.h>
+ #include <linux/string.h>
+ #include <linux/sched.h>
++#include <linux/sched/mm.h>
+ #include <linux/wait.h>
+ #include <linux/workqueue.h>
+ #include <linux/vmalloc.h>
+@@ -108,12 +109,36 @@
+ 
+ struct zms_handle_entry {
+ 	struct zms_block *block;
+-	unsigned int offset;
+-	unsigned int size;
+-	unsigned int slot;
+ 	u32 generation;
++	u16 offset;
++	u16 size;
++	u16 slot;
+ 	u8 flags;
+ };
++
++static void *zms_kvzalloc_gfp(size_t size, gfp_t gfp)
++{
++	if ((gfp & GFP_KERNEL) != GFP_KERNEL && !(gfp & __GFP_ATOMIC)) {
++		unsigned int noio_flag = memalloc_noio_save();
++		void *ptr = kvzalloc(size, GFP_KERNEL);
++
++		memalloc_noio_restore(noio_flag);
++		return ptr;
++	}
++	return kvzalloc(size, gfp);
++}
++
++static void *zms_kvmalloc_array_gfp(size_t n, size_t size, gfp_t gfp)
++{
++	if ((gfp & GFP_KERNEL) != GFP_KERNEL && !(gfp & __GFP_ATOMIC)) {
++		unsigned int noio_flag = memalloc_noio_save();
++		void *ptr = kvmalloc_array(n, size, GFP_KERNEL | (gfp & __GFP_ZERO));
++
++		memalloc_noio_restore(noio_flag);
++		return ptr;
++	}
++	return kvmalloc_array(n, size, gfp);
++}
+ 
+ struct zms_load_snapshot {
+ 	struct zms_block *block;
+@@ -949,7 +974,7 @@
+ 	if (zms_block_data_load(block))
+ 		return 0;
+ 
+-	data = kvzalloc(zms_block_bytes(block), gfp);
++	data = zms_kvzalloc_gfp(zms_block_bytes(block), gfp);
+ 	if (!data)
+ 		return -ENOMEM;
+ 
+@@ -1336,17 +1361,17 @@
+ 	block->pages = class->pages_per_zspage;
+ 	block->slots = class->slots_per_zspage;
+ 	bitmap_size = BITS_TO_LONGS(block->slots) * sizeof(unsigned long);
+-	block->bitmap = kvzalloc(bitmap_size, gfp);
++	block->bitmap = zms_kvzalloc_gfp(bitmap_size, gfp);
+ 	if (!block->bitmap)
+ 		goto err_block;
+ 
+-	block->slot_handles = kvmalloc_array(block->slots,
+-					     sizeof(*block->slot_handles),
+-					     gfp | __GFP_ZERO);
++	block->slot_handles = zms_kvmalloc_array_gfp(block->slots,
++						     sizeof(*block->slot_handles),
++						     gfp | __GFP_ZERO);
+ 	if (!block->slot_handles)
+ 		goto err_block;
+ 
+-	zms_block_data_publish(block, kvzalloc(zms_block_bytes(block), gfp));
++	zms_block_data_publish(block, zms_kvzalloc_gfp(zms_block_bytes(block), gfp));
+ 	if (!zms_block_data_load(block))
+ 		goto err_block;
+ 

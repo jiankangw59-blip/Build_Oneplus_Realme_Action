@@ -115,6 +115,11 @@ on:
         required: true
         default: true
         type: boolean
+      enable_susfs_log:
+        description: "启用SUSFS内核日志(调试用，日常建议关闭以零开销隐藏)"
+        required: false
+        default: false
+        type: boolean
       
       enable_droidspaces:
         description: "添加 Droidspaces 容器支持"
@@ -217,6 +222,7 @@ jobs:
       CUSTOM_KERNEL_SUFFIX:   ${{ github.event.inputs.custom_kernel_suffix }}
       CUSTOM_KERNEL_TIME:     ${{ github.event.inputs.custom_kernel_time }}
       ENABLE_SUSFS:           ${{ github.event.inputs.enable_susfs }}
+      ENABLE_SUSFS_LOG:       ${{ github.event.inputs.enable_susfs_log }}
       ENABLE_DROIDSPACES:     ${{ github.event.inputs.enable_droidspaces }}
       ENABLE_REKERNEL:        ${{ github.event.inputs.enable_ReKernel }}
       ENABLE_ADIOS:           ${{ github.event.inputs.enable_Adios }}
@@ -396,9 +402,10 @@ jobs:
           sudo rm -rf /var/lib/man-db/auto-update &&
           sudo apt update &&
           sudo apt-get install -y --no-install-recommends binutils python-is-python3 libssl-dev libelf-dev dos2unix p7zip-full zstd &
-          wget --tries=5 --retry-connrefused --timeout=30 https://github.com/cctv18/oppo_oplus_realme_sm8750/raw/refs/heads/main/lib/ccache-x86-64 -O ccache &&
+          wget --tries=5 --retry-connrefused --timeout=30 https://github.com/cctv18/oppo_oplus_realme_sm8750/raw/1f68e2c058416a79dcdc5f5052000d8b7d3e7d36/lib/ccache-x86-64 -O ccache &&
+          echo "40ecaea37903393fde418ad46fb8668546a04d6ed3b949059cbd4f1a1c148939  ccache" | sha256sum -c - &&
           sudo cp -f ./ccache /usr/bin/ccache &&
-          sudo chmod +x /usr/bin/ccache &&
+          sudo chmod 0755 /usr/bin/ccache &&
           rm -f ./ccache
           if ! command -v ccache >/dev/null 2>&1 || ! ccache --version >/dev/null 2>&1; then
             echo "::error::ccache 安装失败"
@@ -463,6 +470,9 @@ jobs:
           echo "CCACHE_MAXSIZE=10G" >> $GITHUB_ENV
           # 根据影响源码的功能开关生成缓存变体后缀，避免不同变体互相污染
           CACHE_VARIANT=""
+          if [ "${{ env.DEVICES_NAME }}" = "oneplus_ace_6" ] && [ -n "${KERNEL_VERSION:-}" ]; then
+            CACHE_VARIANT="${CACHE_VARIANT}-${KERNEL_VERSION}"
+          fi
           if [ "${{ env.ENABLE_DROIDSPACES }}" = "true" ]; then
             CACHE_VARIANT="${CACHE_VARIANT}-ds"
           fi
@@ -742,7 +752,7 @@ jobs:
             # 开启虚拟 HCI 设备支持
             echo "CONFIG_BT_HCIVHCI=y" >> ./arch/arm64/configs/gki_defconfig
             # 开启 systemd-coredump 支持
-            echo "CONFIG_STATIC_USERMODEHELPER=n" >> ./arch/arm64/configs/gki_defconfig
+            scripts/config --file ./arch/arm64/configs/gki_defconfig --disable STATIC_USERMODEHELPER
             # 添加 Lindroid EVDI DRM 驱动
             wget https://github.com/cctv18/oppo_oplus_realme_sm8750/raw/refs/heads/main/droidspaces_patch/evdi_drm.patch
             patch -p1 -F 3 < evdi_drm.patch || true
@@ -975,7 +985,11 @@ jobs:
             echo "CONFIG_KSU_SUSFS_TRY_UMOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
             echo "CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
             echo "CONFIG_KSU_SUSFS_SPOOF_UNAME=y" >> ./common/arch/arm64/configs/gki_defconfig
-            echo "CONFIG_KSU_SUSFS_ENABLE_LOG=y" >> ./common/arch/arm64/configs/gki_defconfig
+            if [ "${{ env.ENABLE_SUSFS_LOG }}" == 'true' ]; then
+              ./common/scripts/config --file ./common/arch/arm64/configs/gki_defconfig --enable KSU_SUSFS_ENABLE_LOG
+            else
+              ./common/scripts/config --file ./common/arch/arm64/configs/gki_defconfig --disable KSU_SUSFS_ENABLE_LOG
+            fi
             echo "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y" >> ./common/arch/arm64/configs/gki_defconfig
             echo "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y" >> ./common/arch/arm64/configs/gki_defconfig
             echo "CONFIG_KSU_SUSFS_OPEN_REDIRECT=y" >> ./common/arch/arm64/configs/gki_defconfig
@@ -1132,11 +1146,12 @@ jobs:
           export CCACHE_DIR="${{ env.CCACHE_DIR }}"
           export CCACHE_MAXSIZE="${{ env.CCACHE_MAXSIZE }}"
           export CCACHE_IS_KERNEL_COMPILING="true"
-          echo "sloppiness = file_stat_matches,include_file_ctime,include_file_mtime,pch_defines,file_macro,time_macros" >> "$CCACHE_DIR/ccache.conf"
+          ccache -o sloppiness="file_stat_matches,include_file_ctime,include_file_mtime,pch_defines,file_macro,time_macros"
           cd kernel_workspace/common
-          wget https://github.com/cctv18/oppo_oplus_realme_sm8750/raw/refs/heads/main/lib/libfakestat.so
-          wget https://github.com/cctv18/oppo_oplus_realme_sm8750/raw/refs/heads/main/lib/libfaketimeMT.so
-          chmod 777 ./*.so
+          wget --tries=5 --retry-connrefused --timeout=30 https://github.com/cctv18/oppo_oplus_realme_sm8750/raw/1f68e2c058416a79dcdc5f5052000d8b7d3e7d36/lib/libfakestat.so
+          wget --tries=5 --retry-connrefused --timeout=30 https://github.com/cctv18/oppo_oplus_realme_sm8750/raw/1f68e2c058416a79dcdc5f5052000d8b7d3e7d36/lib/libfaketimeMT.so
+          printf '48453b71186dcd4b596905b990a37453b4b428bf2ab7f4f9e809a405a8be567b  libfakestat.so\nedc6c5afefdaf1404c1df91d8cc6b8193b738bcb1f1678752ddfb93b29d7cc95  libfaketimeMT.so\n' | sha256sum -c -
+          chmod 0755 ./libfakestat.so ./libfaketimeMT.so
           export FAKESTAT="2025-05-25 12:00:00"
           export FAKETIME="@2025-05-25 13:00:00"
           echo "FAKESTAT=$FAKESTAT" >> $GITHUB_ENV
@@ -1171,7 +1186,7 @@ jobs:
           sudo rm -rf /usr/local/lib/android &
           sudo rm -rf /opt/ghc &
           sudo rm -rf /opt/hostedtoolcache/CodeQL &
-          make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="ccache clang" LD="ld.lld" HOSTLD=ld.lld O=out KCFLAGS+=-O2 KCFLAGS+=-Wno-error gki_defconfig
+          make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="ccache clang" LD="ld.lld" HOSTLD=ld.lld O=out KCFLAGS+=-Wno-error gki_defconfig
 
           if [ '${{ inputs.enable_xcy_lmk_policy }}' = 'true' ]; then
             if ! grep -qx 'CONFIG_XCY_LMK_POLICY=y' out/.config; then
@@ -1234,7 +1249,7 @@ jobs:
           if [ "$EFFICIENCY_PROFILE" != off ]; then
             make -j"$(nproc --all)" LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
               CC="$(pwd)/cc-wrapper" LD="$(pwd)/ld-wrapper" HOSTLD=ld.lld O=out \
-              KCFLAGS+=-O2 KCFLAGS+=-Wno-error KBUILD_SYMTYPES=1 kernel/module/version.o
+              KCFLAGS+=-Wno-error KBUILD_SYMTYPES=1 kernel/module/version.o
             cp out/kernel/module/.version.o.cmd ../preflash/efficiency/module-version.cmd
             cp out/kernel/module/version.symtypes ../preflash/efficiency/module-version.symtypes
             python3 "$WORKDIR/efficiency/kmi_baseline.py" quick-crc \
@@ -1245,7 +1260,7 @@ jobs:
           if [ "$ENABLE_SUSFS" = 'true' ]; then
             make -j"$(nproc --all)" LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
               CC="$(pwd)/cc-wrapper" LD="$(pwd)/ld-wrapper" HOSTLD=ld.lld O=out \
-              KCFLAGS+=-O2 KCFLAGS+=-Wno-error \
+              KCFLAGS+=-Wno-error \
               security/selinux/selinuxfs.o security/selinux/status.o security/selinux/ss/services.o \
               security/selinux/hooks.o security/selinux/hooks.i \
               drivers/kernelsu/selinux/rules.o drivers/kernelsu/feature/selinux_hide.o \
@@ -1290,7 +1305,7 @@ jobs:
             fi
             make -k -j"$(nproc --all)" LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
               CC="$(pwd)/cc-wrapper" LD="$(pwd)/ld-wrapper" HOSTLD=ld.lld O=out \
-              KCFLAGS+=-O2 KCFLAGS+=-Wno-error \
+              KCFLAGS+=-Wno-error \
               drivers/rekernel/rekernel_main.o drivers/rekernel/rekernel_netlink.o \
               drivers/rekernel/rekernel_binder.o drivers/rekernel/rekernel_signal.o \
               drivers/rekernel/rekernel_netfilter.o mm/vmscan.o mm/page_alloc.o mm/memory.o \
@@ -1301,7 +1316,7 @@ jobs:
               2>&1 | tee ../preflash/efficiency/compile-preflight.log
           fi
 
-          make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="$(pwd)/cc-wrapper" LD="$(pwd)/ld-wrapper" HOSTLD=ld.lld O=out KCFLAGS+=-O2 KCFLAGS+=-Wno-error Image 2>&1 | tee build.log
+          make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="$(pwd)/cc-wrapper" LD="$(pwd)/ld-wrapper" HOSTLD=ld.lld O=out KCFLAGS+=-Wno-error Image 2>&1 | tee build.log
 
           if [ "${{ inputs.enable_xcy_lmk_policy }}" = true ]; then
             mkdir -p ../preflash/efficiency

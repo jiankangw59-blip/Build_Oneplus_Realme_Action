@@ -121,10 +121,20 @@ int xcy_reclaim_scene_parse(char *data, uint64_t wall_now_sec, uint64_t fallback
 	if (!observed)
 		observed = fallback_sec;
 	if (!xcy_scene_source_valid(value[XCY_SCENE_SOURCE]) ||
-	    unmapped || !observed || wall_now_sec < observed ||
-	    wall_now_sec - observed > maximum_age / 1000U)
+	    unmapped || !observed)
 		return -ESTALE;
-	age = (wall_now_sec - observed) * 1000U;
+	if (wall_now_sec < observed) {
+		/* Tolerate minor NTP/NITZ backward steps up to 60 s instead of
+		 * rejecting a fresh Scene snapshot.
+		 */
+		if (observed - wall_now_sec > 60U)
+			return -ESTALE;
+		age = 0;
+	} else {
+		if (wall_now_sec - observed > maximum_age / 1000U)
+			return -ESTALE;
+		age = (wall_now_sec - observed) * 1000U;
+	}
 	if (age >= now)
 		return -ESTALE;
 	frame->names = xcy_snapshot_calloc(XCY_SCENE_NAMES_MAX * 2, sizeof(*frame->names));

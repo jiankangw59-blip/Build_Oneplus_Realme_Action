@@ -337,22 +337,39 @@ static int xcy_read_scene(struct xcy_policy_file *input, u64 max_age,
 	return error;
 }
 
+static u64 cached_scene_valid_ms = XCY_SCENE_AGE_MS;
+static bool scene_watch_rearm;
+
+static struct fsnotify_group *xcy_watch_scene(void);
+
 static void xcy_refresh_scene(struct work_struct *work)
 {
 	struct xcy_reclaim_protection_frame frame = {0};
 	struct xcy_policy_file input = {0};
+	struct fsnotify_group *old_watch = NULL;
 	const struct cred *previous;
 	bool ready = false;
 
 	mutex_lock(&policy_lock);
 	if (policy_cred) {
 		previous = override_creds(policy_cred);
-		ready = !xcy_read_scene(&input, XCY_SCENE_AGE_MS, &frame) && xcy_file_current(&input);
+		if (scene_watch_rearm) {
+			struct fsnotify_group *next_watch = xcy_watch_scene();
+
+			if (!IS_ERR(next_watch)) {
+				old_watch = scene_watch;
+				scene_watch = next_watch;
+				scene_watch_rearm = false;
+			}
+		}
+		ready = !xcy_read_scene(&input, cached_scene_valid_ms, &frame) && xcy_file_current(&input);
 		revert_creds(previous);
 	}
 	scene_ready = ready;
 	scene_changed(ready ? &frame : NULL);
 	mutex_unlock(&policy_lock);
+	if (old_watch)
+		fsnotify_destroy_group(old_watch);
 	xcy_reclaim_protection_free(&frame);
 	xcy_snapshot_free(input.data);
 }
@@ -362,8 +379,11 @@ static DECLARE_WORK(scene_work, xcy_refresh_scene);
 static int xcy_scene_event(struct fsnotify_mark *mark, u32 mask, struct inode *inode, struct inode *directory,
 			   const struct qstr *name, u32 cookie)
 {
-	if (!name || (name->len == sizeof(XCY_SCENE_NAME) - 1 &&
-		      !memcmp(name->name, XCY_SCENE_NAME, name->len)))
+	if (mask & (FS_DELETE_SELF | FS_MOVE_SELF))
+		WRITE_ONCE(scene_watch_rearm, true);
+	if (!name || (mask & (FS_DELETE_SELF | FS_MOVE_SELF)) ||
+	    (name->len == sizeof(XCY_SCENE_NAME) - 1 &&
+	     !memcmp(name->name, XCY_SCENE_NAME, name->len)))
 		queue_work(system_freezable_power_efficient_wq, &scene_work);
 	return 0;
 }
@@ -492,6 +512,7 @@ int xcy_reclaim_policy_get(struct xcy_reclaim_protection *protection, u64 *grace
 		error = -ESTALE;
 	revert_creds(previous);
 	if (!error) {
+		cached_scene_valid_ms = scene_valid_ms;
 		policy->scene.view.current_game = protection->current_game;
 		scene_ready = true;
 		scene_changed(&policy->scene);
@@ -520,15 +541,26 @@ void xcy_reclaim_policy_note_kill(void)
 
 bool xcy_reclaim_policy_current(const struct xcy_reclaim_policy *policy)
 {
+	static u64 last_checked_gen;
+	static u64 last_checked_ms;
 	const struct cred *previous;
+	u64 now = ktime_to_ms(ktime_get_boottime());
 	bool valid = false;
 
 	mutex_lock(&policy_lock);
-	if (policy_cred && allow_signals && policy->authority == policy_generation) {
-		previous = override_creds(policy_cred);
-		valid = xcy_policy_files_current(policy) &&
-			ktime_to_ms(ktime_get_boottime()) - policy->scene.scene_observed_ms <= policy->scene.scene_valid_ms;
-		revert_creds(previous);
+	if (policy_cred && allow_signals && policy->authority == policy_generation &&
+	    now - policy->scene.scene_observed_ms <= policy->scene.scene_valid_ms) {
+		if (last_checked_gen == policy->authority && now - last_checked_ms < 250ULL) {
+			valid = true;
+		} else {
+			previous = override_creds(policy_cred);
+			valid = xcy_policy_files_current(policy);
+			revert_creds(previous);
+			if (valid) {
+				last_checked_gen = policy->authority;
+				last_checked_ms = now;
+			}
+		}
 	}
 	mutex_unlock(&policy_lock);
 	return valid;
