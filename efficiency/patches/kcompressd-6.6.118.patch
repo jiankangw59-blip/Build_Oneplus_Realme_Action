@@ -179,8 +179,8 @@ diff --git a/mm/page_io.c b/mm/page_io.c
 +		set_cpus_allowed_ptr(current, &allowed);
 +
 +	while (!kthread_should_stop()) {
-+		wait_event(kc->work_wq,
-+			   kcompressd_has_work(kc) || kthread_should_stop());
++		wait_event_idle(kc->work_wq,
++				kcompressd_has_work(kc) || kthread_should_stop());
 +		while ((folio = kcompressd_pop(kc)) != NULL) {
 +			kcompressd_do_swapout(folio);
 +			if (atomic_dec_and_test(&kc->inflight))
