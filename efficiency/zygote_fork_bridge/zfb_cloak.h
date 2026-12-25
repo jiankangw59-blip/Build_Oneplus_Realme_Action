@@ -1,0 +1,50 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+#ifndef _LINUX_ZFB_CLOAK_H
+#define _LINUX_ZFB_CLOAK_H
+
+#include <linux/atomic.h>
+#include <linux/mm_types.h>
+#include <linux/types.h>
+
+extern atomic_t zfb_cloak_active_count;
+
+bool __zfb_vma_is_cloaked(struct mm_struct *mm, struct vm_area_struct *vma);
+bool __zfb_addr_is_cloaked(struct mm_struct *mm, unsigned long start, unsigned long end);
+bool __zfb_vma_is_coalesced_tail(struct mm_struct *mm, struct vm_area_struct *vma);
+unsigned long __zfb_vma_coalesced_end(struct mm_struct *mm,
+				      struct vm_area_struct *vma,
+				      unsigned long cur_end);
+
+static inline bool zfb_vma_is_cloaked(struct mm_struct *mm, struct vm_area_struct *vma)
+{
+	if (likely(atomic_read(&zfb_cloak_active_count) == 0))
+		return false;
+	return __zfb_vma_is_cloaked(mm, vma);
+}
+
+static inline bool zfb_addr_is_cloaked(struct mm_struct *mm,
+				       unsigned long start, unsigned long end)
+{
+	if (likely(atomic_read(&zfb_cloak_active_count) == 0))
+		return false;
+	return __zfb_addr_is_cloaked(mm, start, end);
+}
+
+static inline bool zfb_vma_is_coalesced_tail(struct mm_struct *mm,
+					     struct vm_area_struct *vma)
+{
+	if (likely(atomic_read(&zfb_cloak_active_count) == 0))
+		return false;
+	return __zfb_vma_is_coalesced_tail(mm, vma);
+}
+
+static inline unsigned long zfb_vma_coalesced_end(struct mm_struct *mm,
+						  struct vm_area_struct *vma,
+						  unsigned long cur_end)
+{
+	if (likely(atomic_read(&zfb_cloak_active_count) == 0))
+		return cur_end;
+	return __zfb_vma_coalesced_end(mm, vma, cur_end);
+}
+
+#endif /* _LINUX_ZFB_CLOAK_H */

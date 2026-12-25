@@ -30,8 +30,15 @@ typedef uint64_t __u64;
  */
 #define ZFB_PRCTL_OPEN_FD     0x5a464201
 #define ZFB_PRCTL_SELF_FINISH 0x5a464202
+#define ZFB_PRCTL_MAP_CLOAK   0x5a464203
 #define ZFB_MAGIC_LO          0x7a66625f6f70656eULL
 #define ZFB_MAGIC_HI          0x362e365f62726964ULL
+
+/* Operations & flags for ZFB_PRCTL_MAP_CLOAK (per-mm procfs stealth + r-xp VMA coalescing) */
+#define ZFB_CLOAK_OP_ARM           1UL
+#define ZFB_CLOAK_OP_COMMIT        2UL
+#define ZFB_CLOAK_MAX_RANGES       16U
+#define ZFB_CLOAK_FLAG_COALESCE_RX (1U << 0)
 
 #define ZFB_MAX_MODS          16U
 #define ZFB_MAX_EXTRA_FDS     4U
@@ -68,6 +75,18 @@ struct zfb_stats {
 struct zfb_reloc_entry {
 	__u64 offset;
 	__u64 addend;
+};
+
+struct zfb_cloak_range {
+	__u64 start;
+	__u64 end;
+};
+
+struct zfb_cloak_commit {
+	__u64 token;
+	__u32 flags;
+	__u32 range_count;
+	struct zfb_cloak_range ranges[ZFB_CLOAK_MAX_RANGES];
 };
 
 struct zfb_watch_cfg {

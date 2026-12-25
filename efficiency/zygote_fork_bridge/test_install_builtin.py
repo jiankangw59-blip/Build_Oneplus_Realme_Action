@@ -1,4 +1,4 @@
-"""Host tests for zygote_fork_bridge/install_builtin.py (6.6.89 & 6.6.118, idempotency)."""
+"""Host tests for zygote_fork_bridge/install_builtin.py (6.6.89 & 6.6.118, SUSFS compat, idempotency)."""
 
 import tempfile
 from pathlib import Path
@@ -40,10 +40,95 @@ static struct pid *pid_for_clock(const clockid_t clock, bool gettime)
 """
 
 
-def test_tree(sublevel: str) -> None:
+MOCK_TASK_MMU_C = """// SPDX-License-Identifier: GPL-2.0
+#include <linux/mm.h>
+#include "internal.h"
+
+static void show_map_vma(struct seq_file *m, struct vm_area_struct *vma)
+{
+\tstruct mm_struct *mm = vma->vm_mm;
+\tstruct file *file = vma->vm_file;
+\tconst char *name = NULL;
+
+\tif (file) {
+\t\tdev = inode->i_sb->s_dev;
+\t}
+\tstart = vma->vm_start;
+\tend = VMA_PAD_START(vma);
+
+\tshow_vma_header_prefix(m, start, end, flags, pgoff, dev, ino);
+\tif (mm)
+\t\tanon_name = anon_vma_name(vma);
+}
+
+static void smap_gather_stats(struct vm_area_struct *vma,
+\t\tstruct mem_size_stats *mss, unsigned long start)
+{
+\t(void)vma;
+\t(void)mss;
+\t(void)start;
+}
+
+static int show_smap(struct seq_file *m, void *v)
+{
+\tstruct vm_area_struct *vma = v;
+\tstruct mem_size_stats mss;
+
+\tmemset(&mss, 0, sizeof(mss));
+\tsmap_gather_stats(vma, &mss, 0);
+
+\tshow_map_vma(m, vma);
+
+\tSEQ_PUT_DEC("Size:           ", VMA_PAD_START(vma) - vma->vm_start);
+\treturn 0;
+}
+
+static int show_smaps_rollup(struct seq_file *m, void *v)
+{
+\tdo {
+\t\tsmap_gather_stats(vma, &mss, 0);
+\t} while (0);
+\treturn 0;
+}
+
+static ssize_t pagemap_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
+{
+\t\tret = walk_page_range(mm, start_vaddr, end, &pagemap_ops, &pm);
+\treturn ret;
+}
+
+static int show_numa_map(struct seq_file *m, void *v)
+{
+\tif (!mm)
+\t\treturn 0;
+
+\t/* Ensure we start with an empty set of numa_maps statistics. */
+\treturn 0;
+}
+"""
+
+
+MOCK_BASE_C = """// SPDX-License-Identifier: GPL-2.0
+#include <linux/fs.h>
+#include "internal.h"
+
+static int proc_map_files_readdir(struct file *file, struct dir_context *ctx)
+{
+\tfor_each_vma(vmi, vma) {
+\t\tif (!vma->vm_file)
+\t\t\tcontinue;
+\t\tpos++;
+\t}
+\treturn 0;
+}
+"""
+
+
+def test_tree(sublevel: str, use_vma_pad: bool = True) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / "kernel" / "time").mkdir(parents=True)
+        (root / "fs" / "proc").mkdir(parents=True)
         (root / "Makefile").write_text(
             f"VERSION = 6\nPATCHLEVEL = 6\nSUBLEVEL = {sublevel}\n",
             encoding="utf-8",
@@ -53,20 +138,33 @@ def test_tree(sublevel: str) -> None:
         (root / "kernel" / "time" / "posix-cpu-timers.c").write_text(
             MOCK_PCT_C, encoding="utf-8"
         )
+        tm_src = MOCK_TASK_MMU_C if use_vma_pad else MOCK_TASK_MMU_C.replace("VMA_PAD_START(vma)", "vma->vm_end")
+        (root / "fs" / "proc" / "task_mmu.c").write_text(tm_src, encoding="utf-8")
+        (root / "fs" / "proc" / "base.c").write_text(MOCK_BASE_C, encoding="utf-8")
 
         # First install
         install(root)
         for name in SOURCES:
             assert (root / "kernel" / name).is_file(), f"missing {name}"
+        assert (root / "include" / "linux" / "zfb_cloak.h").is_file()
         sys_after_1 = (root / "kernel" / "sys.c").read_text(encoding="utf-8")
         mk_after_1 = (root / "kernel" / "Makefile").read_text(encoding="utf-8")
         pct_after_1 = (root / "kernel" / "time" / "posix-cpu-timers.c").read_text(
             encoding="utf-8"
         )
+        tm_after_1 = (root / "fs" / "proc" / "task_mmu.c").read_text(encoding="utf-8")
+        base_after_1 = (root / "fs" / "proc" / "base.c").read_text(encoding="utf-8")
+
         assert sys_after_1.count('#include "zfb_core.h"') == 1
         assert sys_after_1.count("zfb_try_prctl(") == 1
         assert sys_after_1.count("ZFB_PRCTL_SELF_FINISH") == 1
+        assert sys_after_1.count("ZFB_PRCTL_MAP_CLOAK") == 1
         assert mk_after_1.count(KBUILD_LINE) == 1
+        assert tm_after_1.count("#include <linux/zfb_cloak.h>") == 1
+        assert tm_after_1.count("zfb_vma_coalesced_end(") == 2
+        assert tm_after_1.count("zfb_addr_is_cloaked(") == 1
+        assert base_after_1.count("#include <linux/zfb_cloak.h>") == 1
+        assert base_after_1.count("zfb_vma_is_cloaked(mm, vma)") == 1
         # Stock posix-cpu-timers.c must remain completely unmodified
         assert pct_after_1 == MOCK_PCT_C
 
@@ -74,15 +172,17 @@ def test_tree(sublevel: str) -> None:
         install(root)
         assert (root / "kernel" / "sys.c").read_text(encoding="utf-8") == sys_after_1
         assert (root / "kernel" / "Makefile").read_text(encoding="utf-8") == mk_after_1
+        assert (root / "fs" / "proc" / "task_mmu.c").read_text(encoding="utf-8") == tm_after_1
+        assert (root / "fs" / "proc" / "base.c").read_text(encoding="utf-8") == base_after_1
         assert (
             root / "kernel" / "time" / "posix-cpu-timers.c"
         ).read_text(encoding="utf-8") == MOCK_PCT_C
 
 
 def main() -> None:
-    test_tree("89")
-    test_tree("118")
-    print("PASS test_install_builtin (6.6.89 & 6.6.118 + idempotent + stock posix-cpu-timers)")
+    test_tree("89", use_vma_pad=False)
+    test_tree("118", use_vma_pad=True)
+    print("PASS test_install_builtin (6.6.89 & 6.6.118 + map cloak + idempotent + stock posix-cpu-timers)")
 
 
 if __name__ == "__main__":
