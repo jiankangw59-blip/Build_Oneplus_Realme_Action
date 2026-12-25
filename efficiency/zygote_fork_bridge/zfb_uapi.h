@@ -40,13 +40,15 @@ typedef uint64_t __u64;
 #define ZFB_CLOAK_MAX_RANGES       16U
 #define ZFB_CLOAK_FLAG_COALESCE_RX (1U << 0)
 
-#define ZFB_MAX_MODS          16U
-#define ZFB_MAX_EXTRA_FDS     4U
-#define ZFB_MAX_PROTECTED_UID 16U
-#define ZFB_MAX_ROOT_UID      16U
-#define ZFB_MAX_SKIP_APPID    90000U
-#define ZFB_MAX_IMG_SIZE      (512U * 1024U)
-#define ZFB_MAX_RELOCS        4096U
+#define ZFB_MAX_MODS            16U
+#define ZFB_MAX_EXTRA_FDS       4U
+#define ZFB_MAX_PROTECTED_UID   16U
+#define ZFB_MAX_ROOT_UID        64U
+#define ZFB_MAX_NO_DENYLIST_UID 64U
+#define ZFB_MAX_ACTIVE_UIDS     4096U
+#define ZFB_MAX_SKIP_APPID      90000U
+#define ZFB_MAX_IMG_SIZE        (512U * 1024U)
+#define ZFB_MAX_RELOCS          4096U
 
 /* Flags for zfb_watch_cfg.flags / zfb_bootstrap_cfg.flags */
 #define ZFB_CFG_HAS_SYSPROP   (1U << 0)
@@ -54,6 +56,7 @@ typedef uint64_t __u64;
 #define ZFB_CFG_BOOTSTRAP     (1U << 2)
 #define ZFB_CFG_NEED_CLEAN_NS (1U << 3)
 #define ZFB_CFG_ENFORCE_DENY  (1U << 4)
+#define ZFB_CFG_KERNEL_WX     (1U << 5)
 
 /* Flags for ZFB_PRCTL_SELF_FINISH arg3 */
 #define ZFB_FINISH_UNMAP_ONLY 0UL
@@ -87,6 +90,12 @@ struct zfb_cloak_commit {
 	__u32 flags;
 	__u32 range_count;
 	struct zfb_cloak_range ranges[ZFB_CLOAK_MAX_RANGES];
+};
+
+struct zfb_uid_list {
+	__u64 appids_ptr;
+	__u32 count;
+	__u32 enable;
 };
 
 struct zfb_watch_cfg {
@@ -150,10 +159,14 @@ struct zfb_bootstrap_cfg {
 	char  extra_tags[ZFB_MAX_EXTRA_FDS][32];
 	char  magic[32];
 	__u32 default_uid_flags;
+	__u32 base_root_flags;
+	__u32 manager_appid;
 	__u32 protected_count;
 	__u32 protected_appids[ZFB_MAX_PROTECTED_UID];
 	__u32 root_count;
+	__u32 no_denylist_count;
 	__u32 root_appids[ZFB_MAX_ROOT_UID];
+	__u32 no_denylist_appids[ZFB_MAX_NO_DENYLIST_UID];
 };
 
 #define ZFB_IOC_MAGIC             'z'
@@ -167,6 +180,7 @@ struct zfb_bootstrap_cfg {
 #define ZFB_IOC_SKIP_UID_DEL      _IOW(ZFB_IOC_MAGIC, 8, __u32)
 #define ZFB_IOC_SKIP_UID_CLEAR    _IOW(ZFB_IOC_MAGIC, 9, __u32)
 #define ZFB_IOC_SET_BOOTSTRAP     _IOW(ZFB_IOC_MAGIC, 10, struct zfb_bootstrap_cfg)
+#define ZFB_IOC_SET_ACTIVE_UIDS   _IOW(ZFB_IOC_MAGIC, 11, struct zfb_uid_list)
 
 /*
  * Event type encoding in zfb_event.parent_pid for sessions with

@@ -124,11 +124,29 @@ static int proc_map_files_readdir(struct file *file, struct dir_context *ctx)
 """
 
 
+MOCK_MPROTECT_C = """// SPDX-License-Identifier: GPL-2.0
+#include <linux/mm.h>
+
+static int do_mprotect_pkey(unsigned long start, size_t len,
+\t\tunsigned long prot, int pkey)
+{
+\treturn 0;
+}
+
+SYSCALL_DEFINE3(mprotect, unsigned long, start, size_t, len,
+\t\tunsigned long, prot)
+{
+\treturn do_mprotect_pkey(start, len, prot, -1);
+}
+"""
+
+
 def test_tree(sublevel: str, use_vma_pad: bool = True) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / "kernel" / "time").mkdir(parents=True)
         (root / "fs" / "proc").mkdir(parents=True)
+        (root / "mm").mkdir(parents=True)
         (root / "Makefile").write_text(
             f"VERSION = 6\nPATCHLEVEL = 6\nSUBLEVEL = {sublevel}\n",
             encoding="utf-8",
@@ -141,6 +159,7 @@ def test_tree(sublevel: str, use_vma_pad: bool = True) -> None:
         tm_src = MOCK_TASK_MMU_C if use_vma_pad else MOCK_TASK_MMU_C.replace("VMA_PAD_START(vma)", "vma->vm_end")
         (root / "fs" / "proc" / "task_mmu.c").write_text(tm_src, encoding="utf-8")
         (root / "fs" / "proc" / "base.c").write_text(MOCK_BASE_C, encoding="utf-8")
+        (root / "mm" / "mprotect.c").write_text(MOCK_MPROTECT_C, encoding="utf-8")
 
         # First install
         install(root)
@@ -154,6 +173,7 @@ def test_tree(sublevel: str, use_vma_pad: bool = True) -> None:
         )
         tm_after_1 = (root / "fs" / "proc" / "task_mmu.c").read_text(encoding="utf-8")
         base_after_1 = (root / "fs" / "proc" / "base.c").read_text(encoding="utf-8")
+        mp_after_1 = (root / "mm" / "mprotect.c").read_text(encoding="utf-8")
 
         assert sys_after_1.count('#include "zfb_core.h"') == 1
         assert sys_after_1.count("zfb_try_prctl(") == 1
@@ -165,6 +185,7 @@ def test_tree(sublevel: str, use_vma_pad: bool = True) -> None:
         assert tm_after_1.count("zfb_addr_is_cloaked(") == 1
         assert base_after_1.count("#include <linux/zfb_cloak.h>") == 1
         assert base_after_1.count("zfb_vma_is_cloaked(mm, vma)") == 1
+        assert mp_after_1.count("int zfb_do_mprotect(") == 1
         # Stock posix-cpu-timers.c must remain completely unmodified
         assert pct_after_1 == MOCK_PCT_C
 
@@ -174,6 +195,7 @@ def test_tree(sublevel: str, use_vma_pad: bool = True) -> None:
         assert (root / "kernel" / "Makefile").read_text(encoding="utf-8") == mk_after_1
         assert (root / "fs" / "proc" / "task_mmu.c").read_text(encoding="utf-8") == tm_after_1
         assert (root / "fs" / "proc" / "base.c").read_text(encoding="utf-8") == base_after_1
+        assert (root / "mm" / "mprotect.c").read_text(encoding="utf-8") == mp_after_1
         assert (
             root / "kernel" / "time" / "posix-cpu-timers.c"
         ).read_text(encoding="utf-8") == MOCK_PCT_C

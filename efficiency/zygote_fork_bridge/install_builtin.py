@@ -173,6 +173,20 @@ BASE_MAP_FILES_HOOK = (
     "\t\t\tcontinue;\n"
 )
 
+MPROTECT_SEAM = (
+    "SYSCALL_DEFINE3(mprotect, unsigned long, start, size_t, len,\n"
+    "\t\tunsigned long, prot)\n"
+    "{\n"
+    "\treturn do_mprotect_pkey(start, len, prot, -1);\n"
+    "}\n"
+)
+MPROTECT_HELPER = (
+    "\nint zfb_do_mprotect(unsigned long start, size_t len, unsigned long prot)\n"
+    "{\n"
+    "\treturn do_mprotect_pkey(start, len, prot, -1);\n"
+    "}\n"
+)
+
 
 def verify_kernel_version(kernel: Path) -> None:
     top = set((kernel / "Makefile").read_text(encoding="utf-8").splitlines())
@@ -258,6 +272,19 @@ def _patch_proc_base(base_path: Path) -> None:
         fh.write(text)
 
 
+def _patch_mprotect(mp_path: Path) -> None:
+    if not mp_path.is_file():
+        return
+    text = mp_path.read_text(encoding="utf-8")
+    if "int zfb_do_mprotect(" in text:
+        return
+    if text.count(MPROTECT_SEAM) != 1:
+        raise SystemExit("Cannot locate unique SYSCALL_DEFINE3(mprotect) seam in mm/mprotect.c")
+    text = text.replace(MPROTECT_SEAM, MPROTECT_SEAM + MPROTECT_HELPER, 1)
+    with open(mp_path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+
+
 def install(kernel: Path) -> None:
     verify_kernel_version(kernel)
     kdir = kernel / "kernel"
@@ -295,6 +322,7 @@ def install(kernel: Path) -> None:
 
     _patch_task_mmu(kernel / "fs" / "proc" / "task_mmu.c")
     _patch_proc_base(kernel / "fs" / "proc" / "base.c")
+    _patch_mprotect(kernel / "mm" / "mprotect.c")
 
 
 def main() -> None:
