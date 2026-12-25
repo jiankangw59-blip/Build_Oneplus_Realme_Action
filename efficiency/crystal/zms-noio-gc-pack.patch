@@ -89,7 +89,7 @@ diff --git a/drivers/crystalfrostwork/crystal_hybridswap/zms.c b/drivers/crystal
 +
 +static void *zms_kvzalloc_gfp(size_t size, gfp_t gfp)
 +{
-+	if ((gfp & GFP_KERNEL) != GFP_KERNEL && !(gfp & __GFP_ATOMIC)) {
++	if ((gfp & GFP_KERNEL) != GFP_KERNEL && gfpflags_allow_blocking(gfp)) {
 +		unsigned int noio_flag = memalloc_noio_save();
 +		void *ptr = kvzalloc(size, GFP_KERNEL);
 +
@@ -101,7 +101,7 @@ diff --git a/drivers/crystalfrostwork/crystal_hybridswap/zms.c b/drivers/crystal
 +
 +static void *zms_kvmalloc_array_gfp(size_t n, size_t size, gfp_t gfp)
 +{
-+	if ((gfp & GFP_KERNEL) != GFP_KERNEL && !(gfp & __GFP_ATOMIC)) {
++	if ((gfp & GFP_KERNEL) != GFP_KERNEL && gfpflags_allow_blocking(gfp)) {
 +		unsigned int noio_flag = memalloc_noio_save();
 +		void *ptr = kvmalloc_array(n, size, GFP_KERNEL | (gfp & __GFP_ZERO));
 +
