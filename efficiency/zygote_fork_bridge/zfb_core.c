@@ -74,7 +74,7 @@ struct zfb_mm_cloak {
 	__u32 tgid;
 	__u32 flags;
 	__u32 range_count;
-	bool sealed;
+	bool active;
 	__u64 token;
 	struct zfb_cloak_range ranges[ZFB_CLOAK_MAX_RANGES];
 };
@@ -108,7 +108,7 @@ static void zfb_cloak_unlink_locked(struct zfb_mm_cloak *rec, struct list_head *
 	list_del_init(&rec->lnode);
 	if (zfb_cloak_total_count > 0)
 		zfb_cloak_total_count--;
-	if (rec->sealed)
+	if (rec->active)
 		atomic_dec(&zfb_cloak_active_count);
 	list_add_tail(&rec->dead_node, dead);
 }
@@ -218,7 +218,7 @@ static inline struct zfb_mm_cloak *zfb_cloak_find_rcu(struct mm_struct *mm)
 	struct zfb_mm_cloak *cur;
 
 	hash_for_each_possible_rcu(zfb_cloak_ht, cur, hnode, (unsigned long)mm) {
-		if (cur->mm == mm && READ_ONCE(cur->sealed)) {
+		if (cur->mm == mm && READ_ONCE(cur->active)) {
 			smp_rmb();
 			return cur;
 		}
@@ -2061,6 +2061,10 @@ static void zfb_cloak_append_current_range(unsigned long start, unsigned long en
 				cur->ranges[idx].end = end;
 				smp_wmb();
 				WRITE_ONCE(cur->range_count, idx + 1);
+				if (!cur->active) {
+					WRITE_ONCE(cur->active, true);
+					atomic_inc(&zfb_cloak_active_count);
+				}
 			}
 			found = true;
 			break;
@@ -2088,18 +2092,30 @@ static void zfb_cloak_append_current_range(unsigned long start, unsigned long en
 	fresh->range_count = 1;
 	fresh->flags = 0;
 	fresh->token = 0;
-	fresh->sealed = true;
+	fresh->active = true;
 
 	spin_lock_irqsave(&zfb_cloak_lock, flags);
 	list_for_each_entry(cur, &zfb_cloak_list, lnode) {
 		if (cur->mm == current->mm) {
-			if (cur->range_count < ZFB_CLOAK_MAX_RANGES) {
+			bool dup = false;
+
+			for (i = 0; i < cur->range_count; i++) {
+				if (cur->ranges[i].start == start && cur->ranges[i].end == end) {
+					dup = true;
+					break;
+				}
+			}
+			if (!dup && cur->range_count < ZFB_CLOAK_MAX_RANGES) {
 				__u32 idx = cur->range_count;
 
 				cur->ranges[idx].start = start;
 				cur->ranges[idx].end = end;
 				smp_wmb();
 				WRITE_ONCE(cur->range_count, idx + 1);
+				if (!cur->active) {
+					WRITE_ONCE(cur->active, true);
+					atomic_inc(&zfb_cloak_active_count);
+				}
 			}
 			found = true;
 			break;
@@ -2124,12 +2140,21 @@ static long zfb_handle_self_finish(u64 token, unsigned long mode,
 				   unsigned long arg4, unsigned long arg5)
 {
 	struct zfb_finish_rec *rec = NULL, *cur, *tmp;
+	struct zfb_cloak_range extra[ZFB_CLOAK_MAX_RANGES];
+	unsigned long extra_cnt = 0;
 	unsigned long flags;
 	__u32 tgid;
 
-	if (token == 0 || arg4 != 0 || arg5 != 0 ||
-	    READ_ONCE(zfb_finish_count) == 0)
+	if (token == 0 || READ_ONCE(zfb_finish_count) == 0)
 		return -ENOSYS;
+	if (mode != ZFB_FINISH_KEEP_MAP) {
+		if (arg4 != 0 || arg5 != 0)
+			return -ENOSYS;
+	} else if (arg4 != 0 || arg5 != 0) {
+		if (arg4 == 0 || arg5 == 0 || arg5 > ZFB_CLOAK_MAX_RANGES)
+			return -EINVAL;
+		extra_cnt = arg5;
+	}
 
 	tgid = (__u32)task_tgid_nr(current);
 	spin_lock_irqsave(&zfb_lock, flags);
@@ -2167,9 +2192,25 @@ static long zfb_handle_self_finish(u64 token, unsigned long mode,
 			regs->pstate &= ~(3UL << 10);
 		}
 #endif
-	} else if (rec->mapped_base && rec->mapped_size) {
-		zfb_cloak_append_current_range(rec->mapped_base,
-					       rec->mapped_base + rec->mapped_size);
+	} else {
+		if (rec->mapped_base && rec->mapped_size) {
+			zfb_cloak_append_current_range(rec->mapped_base,
+						       rec->mapped_base + rec->mapped_size);
+		}
+		if (extra_cnt > 0 &&
+		    copy_from_user(extra, (const void __user *)arg4,
+				   extra_cnt * sizeof(extra[0])) == 0) {
+			unsigned long i;
+
+			for (i = 0; i < extra_cnt; i++) {
+				unsigned long s = (unsigned long)extra[i].start;
+				unsigned long e = (unsigned long)extra[i].end;
+
+				if (s < e && PAGE_ALIGNED(s) && PAGE_ALIGNED(e) &&
+				    e <= TASK_SIZE)
+					zfb_cloak_append_current_range(s, e);
+			}
+		}
 	}
 
 	kref_put(&rec->zcfg->ref, zfb_zcfg_release);
@@ -2215,7 +2256,7 @@ static long zfb_handle_map_cloak(unsigned long op, unsigned long arg3,
 		mmgrab(rec->mm);
 		rec->tgid = (__u32)task_tgid_nr(current);
 		rec->token = tok;
-		rec->sealed = false;
+		rec->active = false;
 
 		if (copy_to_user((__u64 __user *)arg3, &tok, sizeof(tok))) {
 			mmdrop(rec->mm);
@@ -2231,6 +2272,10 @@ static long zfb_handle_map_cloak(unsigned long op, unsigned long arg3,
 					       cur->range_count * sizeof(rec->ranges[0]));
 					rec->range_count = cur->range_count;
 					rec->flags = cur->flags;
+					rec->active = cur->active;
+				} else if (cur->flags != 0) {
+					rec->flags = cur->flags;
+					rec->active = cur->active;
 				}
 				zfb_cloak_unlink_locked(cur, &to_free);
 				break;
@@ -2240,6 +2285,8 @@ static long zfb_handle_map_cloak(unsigned long op, unsigned long arg3,
 			hash_add_rcu(zfb_cloak_ht, &rec->hnode, (unsigned long)rec->mm);
 			list_add_tail(&rec->lnode, &zfb_cloak_list);
 			zfb_cloak_total_count++;
+			if (rec->active)
+				atomic_inc(&zfb_cloak_active_count);
 		} else {
 			spin_unlock_irqrestore(&zfb_cloak_lock, flags);
 			zfb_cloak_retire_list(&to_free);
@@ -2268,7 +2315,7 @@ static long zfb_handle_map_cloak(unsigned long op, unsigned long arg3,
 
 		spin_lock_irqsave(&zfb_cloak_lock, flags);
 		list_for_each_entry(cur, &zfb_cloak_list, lnode) {
-			if (cur->mm == current->mm && !cur->sealed && cur->token == req.token) {
+			if (cur->mm == current->mm && cur->token != 0 && cur->token == req.token) {
 				out_cnt = cur->range_count;
 				for (i = 0; i < req.range_count && out_cnt < ZFB_CLOAK_MAX_RANGES; i++) {
 					__u32 j;
@@ -2290,8 +2337,10 @@ static long zfb_handle_map_cloak(unsigned long op, unsigned long arg3,
 				cur->token = 0;
 				smp_wmb();
 				WRITE_ONCE(cur->range_count, out_cnt);
-				WRITE_ONCE(cur->sealed, true);
-				atomic_inc(&zfb_cloak_active_count);
+				if (!cur->active && (out_cnt > 0 || cur->flags != 0)) {
+					WRITE_ONCE(cur->active, true);
+					atomic_inc(&zfb_cloak_active_count);
+				}
 				matched = true;
 				break;
 			}
