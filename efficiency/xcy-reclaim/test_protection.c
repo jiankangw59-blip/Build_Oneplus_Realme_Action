@@ -20,6 +20,14 @@ static void test_sync_lease(void)
 	assert(xcy_parse_sync_lease(active, size, boot, 2000, &lease) == 1);
 	assert(lease.uid == 10123 && lease.pid == 120 && lease.start_ticks == 95);
 	assert(lease.expires_ms == 3000 && lease.headless);
+	{
+		const char v2_released[] =
+			"{\"version\":2,\"owner\":\"headless\",\"pid\":16676,"
+			"\"requestId\":\"req-1\",\"lease\":\"lease-1\",\"uid\":10500,"
+			"\"startTime\":3015,\"bootId\":\"01234567-89ab-cdef-0123-456789abcdef\","
+			"\"expiresAt\":1500,\"state\":\"released\",\"routeMode\":\"NEEDS_PROXY\"}";
+		assert(xcy_parse_sync_lease(v2_released, sizeof(v2_released) - 1, boot, 2000, &lease) == 2);
+	}
 	assert(xcy_parse_sync_lease(active, size, boot, 3000, &lease) == 2);
 	assert(xcy_parse_sync_lease(active, size, previous_boot, 100, &lease) == 2);
 	assert(xcy_parse_sync_lease(active, size - 1, boot, 2000, &lease) == 0);

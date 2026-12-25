@@ -52,9 +52,15 @@ static void xcy_schedule_deadline(struct xcy_reclaim_runtime *runtime, s64 now)
 	s64 deadline = runtime->pending ? runtime->expires_ms :
 		xcy_system_reclaim_deadline(&runtime->policy);
 
-	/* A successful batch gets one feedback timer. Rate waits after empty or
-	 * interrupted rounds rely on the next eligible PSI event. */
-	if (!deadline || (!runtime->pending && runtime->policy.phase == XCY_SYSTEM_RECLAIM_RATE_WAIT)) {
+	/* Keep a bounded power-efficient retry timer while pressure stays
+	 * CRITICAL so persistent ZRAM/RAM saturation recovers without waiting
+	 * for the next foreground PSI stutter; cancel immediately when healthy. */
+	if (!deadline) {
+		cancel_delayed_work(&runtime->deadline);
+		return;
+	}
+	if (!runtime->pending && runtime->policy.phase == XCY_SYSTEM_RECLAIM_RATE_WAIT &&
+	    xcy_ram_pressure() != XCY_SYSTEM_PRESSURE_CRITICAL) {
 		cancel_delayed_work(&runtime->deadline);
 		return;
 	}
@@ -64,9 +70,17 @@ static void xcy_schedule_deadline(struct xcy_reclaim_runtime *runtime, s64 now)
 
 static void xcy_retry_later(struct xcy_reclaim_runtime *runtime, s64 now)
 {
+	int delay_ms = XCY_SYSTEM_RECLAIM_EPISODE_GAP_MS;
+
+	if (runtime->idle_retries >= 2)
+		delay_ms = XCY_SYSTEM_RECLAIM_EPISODE_GAP_MS * 4; /* 120s backoff when only protected apps remain */
+	else if (runtime->idle_retries == 1)
+		delay_ms = XCY_SYSTEM_RECLAIM_EPISODE_GAP_MS * 2; /* 60s */
+	if (runtime->idle_retries < 4)
+		++runtime->idle_retries;
 	runtime->policy.phase = XCY_SYSTEM_RECLAIM_RATE_WAIT;
 	runtime->policy.episode_actions = 0;
-	xcy_system_reclaim_set_deadline(&runtime->policy, now, XCY_SYSTEM_RECLAIM_EPISODE_GAP_MS);
+	xcy_system_reclaim_set_deadline(&runtime->policy, now, delay_ms);
 }
 
 static void xcy_retire_pending(struct xcy_reclaim_runtime *runtime, bool timed_out)
@@ -94,6 +108,8 @@ static void xcy_observe(struct xcy_reclaim_runtime *runtime)
 	}
 	now = xcy_now_ms();
 	pressure = xcy_ram_pressure();
+	if (pressure != XCY_SYSTEM_PRESSURE_CRITICAL)
+		runtime->idle_retries = 0;
 	if (runtime->pending) {
 		if (pressure != XCY_SYSTEM_PRESSURE_CRITICAL) {
 			xcy_retire_pending(runtime, false);
@@ -200,10 +216,12 @@ static int xcy_check_request(struct xcy_reclaim_runtime *runtime, u64 request, s
 static void xcy_finish_request(struct xcy_reclaim_runtime *runtime, enum xcy_reclaim_outcome outcome, s64 now)
 {
 	runtime->pending = 0;
-	if (outcome == XCY_RECLAIM_ACTION_SENT)
+	if (outcome == XCY_RECLAIM_ACTION_SENT) {
+		runtime->idle_retries = 0;
 		xcy_reclaim_complete_batch(&runtime->policy, now);
-	else
+	} else {
 		xcy_retry_later(runtime, now);
+	}
 	xcy_schedule_deadline(runtime, now);
 }
 

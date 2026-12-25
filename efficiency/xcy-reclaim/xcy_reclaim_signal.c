@@ -6,6 +6,7 @@
 
 #include "xcy_reclaim_identity.h"
 #include "xcy_reclaim_channel.h"
+#include "xcy_reclaim_policy.h"
 #include "xcy_reclaim_pss.h"
 #include "xcy_reclaim_signal.h"
 
@@ -124,8 +125,10 @@ static enum xcy_reclaim_outcome xcy_signal_group(const struct xcy_signal_round *
 				outcome = XCY_RECLAIM_ACTION_FAILED;
 			break;
 		}
-		if (!pick->first_signal_ms)
+		if (!pick->first_signal_ms) {
 			pick->first_signal_ms = ktime_to_ms(ktime_get_boottime());
+			xcy_reclaim_policy_note_kill();
+		}
 		outcome = XCY_RECLAIM_ACTION_SENT;
 	}
 	return outcome;

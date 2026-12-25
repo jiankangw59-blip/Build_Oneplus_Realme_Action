@@ -11,6 +11,7 @@ void xcy_reclaim_policy_unregister(void);
 int xcy_reclaim_policy_get(struct xcy_reclaim_protection *protection, u64 *grace_ms,
 			  struct xcy_reclaim_policy **result);
 bool xcy_reclaim_policy_active(void);
+void xcy_reclaim_policy_note_kill(void);
 bool xcy_reclaim_policy_current(const struct xcy_reclaim_policy *policy);
 void xcy_reclaim_policy_put(struct xcy_reclaim_policy *policy);
 

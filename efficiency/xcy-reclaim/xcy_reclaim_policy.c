@@ -55,6 +55,8 @@ struct xcy_reclaim_policy {
 
 static DEFINE_MUTEX(policy_lock);
 static atomic_t policy_active = ATOMIC_INIT(0);
+static atomic_t last_policy_err = ATOMIC_INIT(0);
+static atomic64_t kills_total = ATOMIC64_INIT(0);
 static const struct cred *policy_cred;
 static struct path policy_root;
 static u64 policy_generation;
@@ -498,6 +500,7 @@ int xcy_reclaim_policy_get(struct xcy_reclaim_protection *protection, u64 *grace
 	}
 unlock:
 	mutex_unlock(&policy_lock);
+	atomic_set(&last_policy_err, error);
 	if (error)
 		xcy_reclaim_policy_put(policy);
 	else
@@ -508,6 +511,11 @@ unlock:
 bool xcy_reclaim_policy_active(void)
 {
 	return atomic_read(&policy_active) != 0;
+}
+
+void xcy_reclaim_policy_note_kill(void)
+{
+	atomic64_inc(&kills_total);
 }
 
 bool xcy_reclaim_policy_current(const struct xcy_reclaim_policy *policy)
@@ -594,7 +602,7 @@ static long xcy_policy_ioctl(struct file *file, unsigned int command, unsigned l
 static ssize_t xcy_policy_read(struct file *file, char __user *buffer,
 			       size_t length, loff_t *pos)
 {
-	char status[160];
+	char status[224];
 	int len;
 	bool signals, ready;
 
@@ -606,11 +614,14 @@ static ssize_t xcy_policy_read(struct file *file, char __user *buffer,
 	ready = scene_ready;
 	mutex_unlock(&policy_lock);
 	len = scnprintf(status, sizeof(status),
-			"publisher_connected=%d\nevents_connected=%d\nallow_signals=%d\nscene_ready=%d\n",
+			"publisher_connected=%d\nevents_connected=%d\nallow_signals=%d\n"
+			"scene_ready=%d\nlast_policy_err=%d\nkills_total=%llu\n",
 			xcy_reclaim_channel_connected() ? 1 : 0,
 			xcy_reclaim_events_connected() ? 1 : 0,
 			signals ? 1 : 0,
-			ready ? 1 : 0);
+			ready ? 1 : 0,
+			atomic_read(&last_policy_err),
+			(unsigned long long)atomic64_read(&kills_total));
 	return simple_read_from_buffer(buffer, length, pos, status, len);
 }
 

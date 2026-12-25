@@ -134,7 +134,7 @@ int xcy_parse_sync_lease(const char *data, size_t length, const char *boot_id,
 		xcy_json_skip_space(&p, end);
 	}
 	xcy_json_skip_space(&p, end);
-	if (p != end || seen != 255 || version != 1 || uid > XCY_RECLAIM_INT32_MAX || uid % 100000 < 10000 ||
+	if (p != end || seen != 255 || (version != 1 && version != 2) || uid > XCY_RECLAIM_INT32_MAX || uid % 100000 < 10000 ||
 		pid == 0 || pid > XCY_RECLAIM_INT32_MAX || start == 0 ||
 		(strcmp(owner, "reader") != 0 && strcmp(owner, "headless") != 0)) return 0;
 	boot_relation = xcy_boot_uuid_relation(boot, boot_id);

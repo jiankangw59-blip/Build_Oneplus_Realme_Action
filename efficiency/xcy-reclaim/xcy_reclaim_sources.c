@@ -1,7 +1,9 @@
 #include <linux/errno.h>
 #include <linux/init.h>
 #include <linux/ktime.h>
+#include <linux/math64.h>
 #include <linux/mutex.h>
+#include <linux/param.h>
 #include <linux/refcount.h>
 #include <linux/slab.h>
 #include <linux/xarray.h>
@@ -12,6 +14,12 @@
 #include "xcy_reclaim_protection.h"
 
 #define XCY_HISTORY_MAX 512U
+#define XCY_RECENT_SCENE_MAX 32U
+
+struct xcy_recent_scene_row {
+	char package[XCY_MEMORY_PACKAGE_BYTES];
+	u64 last_seen_ms;
+};
 
 struct xcy_payload {
 	struct xcy_reclaim_protection_frame frame;
@@ -30,6 +38,7 @@ struct xcy_history_row {
 static DEFINE_MUTEX(source_lock);
 static DEFINE_XARRAY(history);
 static xcy_kill_cooldown_entry_t cooldown[128];
+static struct xcy_recent_scene_row recent_scene[XCY_RECENT_SCENE_MAX];
 static size_t history_count;
 static u64 observations;
 static u64 latest_grace_ms;
@@ -68,6 +77,7 @@ static void xcy_sources_reset(void)
 	scene_valid_ms = 0;
 	latest_grace_ms = 0;
 	memset(cooldown, 0, sizeof(cooldown));
+	memset(recent_scene, 0, sizeof(recent_scene));
 	xcy_clear_history();
 	mutex_unlock(&source_lock);
 	xcy_payload_put(protection);
@@ -108,29 +118,74 @@ static bool xcy_scene_fresh(u64 now)
 	return scene_observed_ms && now >= scene_observed_ms && now - scene_observed_ms <= scene_valid_ms;
 }
 
+static void xcy_record_recent_scene(const char *package, u64 now)
+{
+	size_t i, slot = 0;
+	u64 oldest = U64_MAX;
+
+	if (!package || !*package)
+		return;
+	for (i = 0; i < ARRAY_SIZE(recent_scene); ++i) {
+		if (!strcmp(recent_scene[i].package, package)) {
+			recent_scene[i].last_seen_ms = now;
+			return;
+		}
+		if (!recent_scene[i].last_seen_ms) {
+			slot = i;
+			break;
+		}
+		if (recent_scene[i].last_seen_ms < oldest) {
+			oldest = recent_scene[i].last_seen_ms;
+			slot = i;
+		}
+	}
+	strscpy(recent_scene[slot].package, package, sizeof(recent_scene[slot].package));
+	recent_scene[slot].last_seen_ms = now;
+}
+
+static u64 xcy_lookup_recent_scene(const char *package)
+{
+	size_t i;
+
+	if (!package || !*package)
+		return 0;
+	for (i = 0; i < ARRAY_SIZE(recent_scene); ++i) {
+		if (recent_scene[i].last_seen_ms && !strcmp(recent_scene[i].package, package))
+			return recent_scene[i].last_seen_ms;
+	}
+	return 0;
+}
+
 static void xcy_scene_changed(const struct xcy_reclaim_protection_frame *frame)
 {
 	u64 now = ktime_to_ms(ktime_get_boottime());
 	struct xcy_history_row *row;
 	unsigned long uid;
+	size_t i;
 
 	mutex_lock(&source_lock);
-	if (!frame || !xcy_scene_fresh(now))
+	if (!frame) {
 		xcy_clear_history();
-	if (frame) {
-		xa_for_each(&history, uid, row) {
-			bool visible = xcy_scene_has(&frame->view, row->package);
-
-			if (row->scene_visible != visible)
-				xcy_note_visibility(row, visible, now);
-			row->scene_visible = visible;
-		}
-		scene_observed_ms = frame->scene_observed_ms;
-		scene_valid_ms = frame->scene_valid_ms;
-	} else {
 		scene_observed_ms = 0;
 		scene_valid_ms = 0;
+		mutex_unlock(&source_lock);
+		return;
 	}
+	for (i = 0; i < frame->view.visible.count; ++i)
+		xcy_record_recent_scene(frame->view.visible.values[i], now);
+	for (i = 0; i < frame->view.active.count; ++i)
+		xcy_record_recent_scene(frame->view.active.values[i], now);
+	if (frame->view.current_game)
+		xcy_record_recent_scene(frame->view.current_game, now);
+	xa_for_each(&history, uid, row) {
+		bool visible = xcy_scene_has(&frame->view, row->package);
+
+		if (row->scene_visible != visible)
+			xcy_note_visibility(row, visible, now);
+		row->scene_visible = visible;
+	}
+	scene_observed_ms = frame->scene_observed_ms;
+	scene_valid_ms = frame->scene_valid_ms;
 	mutex_unlock(&source_lock);
 }
 
@@ -229,7 +284,7 @@ static void xcy_sources_observe(const xcy_memory_snapshot_t *snapshot, const str
 	++observations;
 	for (i = 0; i < snapshot->count; ++i) {
 		const xcy_memory_process_t *process = &snapshot->items[i];
-		bool visible;
+		bool visible, new_row = false;
 
 		if (process->classification != XCY_MEMORY_CLASS_THIRD_PARTY ||
 		    !(process->flags & XCY_MEMORY_IDENTITY_VALID))
@@ -253,11 +308,25 @@ static void xcy_sources_observe(const xcy_memory_snapshot_t *snapshot, const str
 				continue;
 			}
 			++history_count;
+			new_row = true;
 		}
 		row->scene_visible = xcy_scene_has(&view->protection, process->pkg);
 		visible = (row->seen == observations && row->visible) || row->scene_visible ||
 			(process->importance > 0 && process->importance <= 200) ||
 			(process->procstate >= 0 && process->procstate <= 6);
+		if (new_row && !visible && process->importance >= 400 && process->procstate >= 15) {
+			u64 seen_ms = xcy_lookup_recent_scene(process->pkg);
+
+			if (seen_ms && seen_ms <= now) {
+				row->last_used = seen_ms;
+				row->background_since = seen_ms;
+			} else if (process->starttime) {
+				u64 start_ms = div_u64(process->starttime * 1000ULL, USER_HZ);
+
+				if (start_ms && start_ms <= now)
+					row->background_since = start_ms;
+			}
+		}
 		xcy_note_visibility(row, visible, now);
 		row->seen = observations;
 	}
