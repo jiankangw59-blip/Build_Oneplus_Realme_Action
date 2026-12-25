@@ -16,6 +16,10 @@ bool __zfb_vma_is_coalesced_tail(struct mm_struct *mm, struct vm_area_struct *vm
 unsigned long __zfb_vma_coalesced_end(struct mm_struct *mm,
 				      struct vm_area_struct *vma,
 				      unsigned long cur_end);
+struct vm_area_struct *__zfb_resolve_map_files_vma(struct mm_struct *mm,
+						   struct vm_area_struct *vma,
+						   unsigned long vm_start,
+						   unsigned long vm_end);
 
 static inline bool zfb_vma_is_cloaked(struct mm_struct *mm, struct vm_area_struct *vma)
 {
@@ -56,6 +60,15 @@ static inline unsigned long zfb_vma_coalesced_end(struct mm_struct *mm,
 	if (likely(atomic_read(&zfb_cloak_active_count) == 0))
 		return cur_end;
 	return __zfb_vma_coalesced_end(mm, vma, cur_end);
+}
+
+static inline struct vm_area_struct *
+zfb_resolve_map_files_vma(struct mm_struct *mm, struct vm_area_struct *vma,
+			  unsigned long vm_start, unsigned long vm_end)
+{
+	if (likely(atomic_read(&zfb_cloak_active_count) == 0))
+		return vma;
+	return __zfb_resolve_map_files_vma(mm, vma, vm_start, vm_end);
 }
 
 #endif /* _LINUX_ZFB_CLOAK_H */

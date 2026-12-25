@@ -235,9 +235,14 @@ bool __zfb_vma_is_cloaked(struct mm_struct *mm, struct vm_area_struct *vma)
 		return false;
 	rcu_read_lock();
 	rec = zfb_cloak_find_rcu(mm);
-	if (unlikely(rec) && rec->range_count > 0)
-		hit = zfb_cloak_ranges_hit(rec->ranges, rec->range_count,
-					   vma->vm_start, vma->vm_end);
+	if (unlikely(rec)) {
+		__u32 cnt = READ_ONCE(rec->range_count);
+
+		smp_rmb();
+		if (cnt > 0)
+			hit = zfb_cloak_ranges_hit(rec->ranges, cnt,
+						   vma->vm_start, vma->vm_end);
+	}
 	rcu_read_unlock();
 	return hit;
 }
@@ -251,8 +256,13 @@ bool __zfb_addr_is_cloaked(struct mm_struct *mm, unsigned long start, unsigned l
 		return false;
 	rcu_read_lock();
 	rec = zfb_cloak_find_rcu(mm);
-	if (unlikely(rec) && rec->range_count > 0)
-		hit = zfb_cloak_ranges_hit(rec->ranges, rec->range_count, start, end);
+	if (unlikely(rec)) {
+		__u32 cnt = READ_ONCE(rec->range_count);
+
+		smp_rmb();
+		if (cnt > 0)
+			hit = zfb_cloak_ranges_hit(rec->ranges, cnt, start, end);
+	}
 	rcu_read_unlock();
 	return hit;
 }
@@ -272,8 +282,11 @@ void __zfb_cloak_mask_pagemap(struct mm_struct *mm, unsigned long start_vaddr,
 
 	rcu_read_lock();
 	rec = zfb_cloak_find_rcu(mm);
-	if (unlikely(rec) && rec->range_count > 0) {
-		for (i = 0; i < rec->range_count; i++) {
+	if (unlikely(rec)) {
+		__u32 cnt = READ_ONCE(rec->range_count);
+
+		smp_rmb();
+		for (i = 0; i < cnt; i++) {
 			unsigned long r_start = (unsigned long)rec->ranges[i].start;
 			unsigned long r_end = (unsigned long)rec->ranges[i].end;
 			unsigned long ov_start, ov_end, first_idx, last_idx;
@@ -306,8 +319,9 @@ bool __zfb_vma_is_coalesced_tail(struct mm_struct *mm, struct vm_area_struct *vm
 	rcu_read_lock();
 	rec = zfb_cloak_find_rcu(mm);
 	if (unlikely(rec)) {
-		cflags = rec->flags;
-		cnt = rec->range_count;
+		cflags = READ_ONCE(rec->flags);
+		cnt = READ_ONCE(rec->range_count);
+		smp_rmb();
 		if (cnt > 0 && (cflags & ZFB_CLOAK_FLAG_COALESCE_RX))
 			memcpy(ranges, rec->ranges, cnt * sizeof(ranges[0]));
 	}
@@ -337,8 +351,9 @@ unsigned long __zfb_vma_coalesced_end(struct mm_struct *mm,
 	rcu_read_lock();
 	rec = zfb_cloak_find_rcu(mm);
 	if (unlikely(rec)) {
-		cflags = rec->flags;
-		cnt = rec->range_count;
+		cflags = READ_ONCE(rec->flags);
+		cnt = READ_ONCE(rec->range_count);
+		smp_rmb();
 		if (cnt > 0 && (cflags & ZFB_CLOAK_FLAG_COALESCE_RX))
 			memcpy(ranges, rec->ranges, cnt * sizeof(ranges[0]));
 	}
@@ -359,6 +374,28 @@ unsigned long __zfb_vma_coalesced_end(struct mm_struct *mm,
 		end = cur->vm_end;
 	}
 	return end;
+}
+
+struct vm_area_struct *__zfb_resolve_map_files_vma(struct mm_struct *mm,
+						   struct vm_area_struct *vma,
+						   unsigned long vm_start,
+						   unsigned long vm_end)
+{
+	if (!mm)
+		return vma;
+	if (!vma) {
+		struct vm_area_struct *cand = find_vma(mm, vm_start);
+
+		if (cand && cand->vm_start == vm_start &&
+		    !__zfb_vma_is_cloaked(mm, cand) &&
+		    !__zfb_vma_is_coalesced_tail(mm, cand) &&
+		    __zfb_vma_coalesced_end(mm, cand, cand->vm_end) == vm_end)
+			return cand;
+		return NULL;
+	}
+	if (__zfb_vma_is_cloaked(mm, vma) || __zfb_vma_is_coalesced_tail(mm, vma))
+		return NULL;
+	return vma;
 }
 
 #define ZFB_PAUSE_TIMEOUT_MS 5000U
@@ -1936,6 +1973,118 @@ static const struct file_operations zfb_fops = {
 	.llseek = noop_llseek,
 };
 
+static int zfb_cloak_ensure_hooks(void)
+{
+	int rc = 0;
+
+	mutex_lock(&zfb_reg_mutex);
+	if (!zfb_cloak_hooks_registered) {
+		rc = register_trace_sched_process_exit(zfb_cloak_on_exit, NULL);
+		if (rc == 0) {
+			rc = register_trace_sched_process_exec(zfb_cloak_on_exec, NULL);
+			if (rc == 0)
+				zfb_cloak_hooks_registered = true;
+			else {
+				unregister_trace_sched_process_exit(zfb_cloak_on_exit, NULL);
+				tracepoint_synchronize_unregister();
+			}
+		}
+	}
+	mutex_unlock(&zfb_reg_mutex);
+	return rc;
+}
+
+/*
+ * Append a kernel-verified range (e.g. ZFB_FINISH_KEEP_MAP loader image) to
+ * current->mm's procfs cloak record, creating a sealed record if none exists.
+ */
+static void zfb_cloak_append_current_range(unsigned long start, unsigned long end)
+{
+	struct zfb_mm_cloak *cur, *fresh = NULL;
+	unsigned long flags;
+	bool found = false;
+	__u32 i;
+
+	if (!current->mm || end <= start)
+		return;
+
+	spin_lock_irqsave(&zfb_cloak_lock, flags);
+	list_for_each_entry(cur, &zfb_cloak_list, lnode) {
+		if (cur->mm == current->mm) {
+			bool dup = false;
+
+			for (i = 0; i < cur->range_count; i++) {
+				if (cur->ranges[i].start == start && cur->ranges[i].end == end) {
+					dup = true;
+					break;
+				}
+			}
+			if (!dup && cur->range_count < ZFB_CLOAK_MAX_RANGES) {
+				__u32 idx = cur->range_count;
+
+				cur->ranges[idx].start = start;
+				cur->ranges[idx].end = end;
+				smp_wmb();
+				WRITE_ONCE(cur->range_count, idx + 1);
+			}
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&zfb_cloak_lock, flags);
+	if (found)
+		return;
+
+	if (zfb_cloak_ensure_hooks() != 0)
+		return;
+
+	fresh = kzalloc(sizeof(*fresh), GFP_KERNEL);
+	if (!fresh)
+		return;
+	INIT_HLIST_NODE(&fresh->hnode);
+	INIT_LIST_HEAD(&fresh->lnode);
+	INIT_LIST_HEAD(&fresh->dead_node);
+	INIT_WORK(&fresh->free_work, zfb_cloak_free_work);
+	fresh->mm = current->mm;
+	mmgrab(fresh->mm);
+	fresh->tgid = (__u32)task_tgid_nr(current);
+	fresh->ranges[0].start = start;
+	fresh->ranges[0].end = end;
+	fresh->range_count = 1;
+	fresh->flags = 0;
+	fresh->token = 0;
+	fresh->sealed = true;
+
+	spin_lock_irqsave(&zfb_cloak_lock, flags);
+	list_for_each_entry(cur, &zfb_cloak_list, lnode) {
+		if (cur->mm == current->mm) {
+			if (cur->range_count < ZFB_CLOAK_MAX_RANGES) {
+				__u32 idx = cur->range_count;
+
+				cur->ranges[idx].start = start;
+				cur->ranges[idx].end = end;
+				smp_wmb();
+				WRITE_ONCE(cur->range_count, idx + 1);
+			}
+			found = true;
+			break;
+		}
+	}
+	if (!found && zfb_cloak_total_count < ZFB_MAX_CLOAK_RECS) {
+		hash_add_rcu(zfb_cloak_ht, &fresh->hnode, (unsigned long)fresh->mm);
+		list_add_tail(&fresh->lnode, &zfb_cloak_list);
+		zfb_cloak_total_count++;
+		atomic_inc(&zfb_cloak_active_count);
+		fresh = NULL;
+	}
+	spin_unlock_irqrestore(&zfb_cloak_lock, flags);
+
+	if (fresh) {
+		mmdrop(fresh->mm);
+		kfree(fresh);
+	}
+}
+
 static long zfb_handle_self_finish(u64 token, unsigned long mode,
 				   unsigned long arg4, unsigned long arg5)
 {
@@ -1983,6 +2132,9 @@ static long zfb_handle_self_finish(u64 token, unsigned long mode,
 			regs->pstate &= ~(3UL << 10);
 		}
 #endif
+	} else if (rec->mapped_base && rec->mapped_size) {
+		zfb_cloak_append_current_range(rec->mapped_base,
+					       rec->mapped_base + rec->mapped_size);
 	}
 
 	kref_put(&rec->zcfg->ref, zfb_zcfg_release);
@@ -2009,20 +2161,7 @@ static long zfb_handle_map_cloak(unsigned long op, unsigned long arg3,
 		    !ns_capable_noaudit(&init_user_ns, CAP_SYS_ADMIN) || !arg3)
 			return -ENOSYS;
 
-		mutex_lock(&zfb_reg_mutex);
-		if (!zfb_cloak_hooks_registered) {
-			rc = register_trace_sched_process_exit(zfb_cloak_on_exit, NULL);
-			if (rc == 0) {
-				rc = register_trace_sched_process_exec(zfb_cloak_on_exec, NULL);
-				if (rc == 0)
-					zfb_cloak_hooks_registered = true;
-				else {
-					unregister_trace_sched_process_exit(zfb_cloak_on_exit, NULL);
-					tracepoint_synchronize_unregister();
-				}
-			}
-		}
-		mutex_unlock(&zfb_reg_mutex);
+		rc = zfb_cloak_ensure_hooks();
 		if (rc)
 			return rc;
 

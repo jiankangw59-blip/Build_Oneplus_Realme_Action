@@ -116,6 +116,22 @@ MOCK_BASE_C = """// SPDX-License-Identifier: GPL-2.0
 #include <linux/fs.h>
 #include "internal.h"
 
+static int map_files_d_revalidate(struct dentry *dentry, unsigned int flags)
+{
+\t\t\texact_vma_exists = !!find_exact_vma(mm, vm_start,
+\t\t\t\t\t\t\t    vm_end);
+\treturn exact_vma_exists;
+}
+
+static int map_files_get_link(struct dentry *dentry, struct path *path)
+{
+\tvma = find_exact_vma(mm, vm_start, vm_end);
+\tif (vma && vma->vm_file) {
+\t\treturn 0;
+\t}
+\treturn -ENOENT;
+}
+
 static struct dentry *proc_map_files_lookup(struct inode *dir,
 \t\tstruct dentry *dentry, unsigned int flags)
 {
@@ -200,8 +216,9 @@ def test_tree(sublevel: str, use_vma_pad: bool = True) -> None:
         assert tm_after_1.count("zfb_vma_coalesced_end(") == 2
         assert tm_after_1.count("zfb_cloak_mask_pagemap(") == 1
         assert base_after_1.count("#include <linux/zfb_cloak.h>") == 1
-        assert base_after_1.count("zfb_vma_is_cloaked(mm, vma)") == 2
-        assert base_after_1.count("zfb_vma_coalesced_end(") == 2
+        assert base_after_1.count("zfb_resolve_map_files_vma(") == 3
+        assert base_after_1.count("zfb_vma_is_cloaked(mm, vma)") == 1
+        assert base_after_1.count("zfb_vma_coalesced_end(") == 1
         assert mp_after_1.count("int zfb_do_mprotect(") == 1
         # Stock posix-cpu-timers.c must remain completely unmodified
         assert pct_after_1 == MOCK_PCT_C

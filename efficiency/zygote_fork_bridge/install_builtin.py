@@ -180,22 +180,35 @@ BASE_MAP_FILES_END_PAD_HOOK = "\t\tp->end = zfb_vma_coalesced_end(mm, vma, VMA_P
 BASE_MAP_FILES_END_NOPAD_SEAM = "\t\tp->end = vma->vm_end;\n"
 BASE_MAP_FILES_END_NOPAD_HOOK = "\t\tp->end = zfb_vma_coalesced_end(mm, vma, vma->vm_end);\n"
 
+BASE_MAP_FILES_REVAL_SEAM = (
+    "\t\t\texact_vma_exists = !!find_exact_vma(mm, vm_start,\n"
+    "\t\t\t\t\t\t\t    vm_end);\n"
+)
+BASE_MAP_FILES_REVAL_HOOK = (
+    "\t\t\texact_vma_exists = !!zfb_resolve_map_files_vma(mm,\n"
+    "\t\t\t\t\tfind_exact_vma(mm, vm_start, vm_end),\n"
+    "\t\t\t\t\tvm_start, vm_end);\n"
+)
+
+BASE_MAP_FILES_GETLINK_SEAM = (
+    "\tvma = find_exact_vma(mm, vm_start, vm_end);\n"
+    "\tif (vma && vma->vm_file) {\n"
+)
+BASE_MAP_FILES_GETLINK_HOOK = (
+    "\tvma = zfb_resolve_map_files_vma(mm, find_exact_vma(mm, vm_start, vm_end),\n"
+    "\t\t\t\t\tvm_start, vm_end);\n"
+    "\tif (vma && vma->vm_file) {\n"
+)
+
 BASE_MAP_FILES_LOOKUP_SEAM = (
     "\tvma = find_exact_vma(mm, vm_start, vm_end);\n"
     "\tif (!vma)\n"
     "\t\tgoto out_no_vma;\n"
 )
 BASE_MAP_FILES_LOOKUP_HOOK = (
-    "\tvma = find_exact_vma(mm, vm_start, vm_end);\n"
-    "\tif (!vma) {\n"
-    "\t\tstruct vm_area_struct *zfb_vma = find_vma(mm, vm_start);\n"
-    "\t\tif (zfb_vma && zfb_vma->vm_start == vm_start &&\n"
-    "\t\t    !zfb_vma_is_cloaked(mm, zfb_vma) &&\n"
-    "\t\t    !zfb_vma_is_coalesced_tail(mm, zfb_vma) &&\n"
-    "\t\t    zfb_vma_coalesced_end(mm, zfb_vma, zfb_vma->vm_end) == vm_end)\n"
-    "\t\t\tvma = zfb_vma;\n"
-    "\t}\n"
-    "\tif (!vma || zfb_vma_is_cloaked(mm, vma) || zfb_vma_is_coalesced_tail(mm, vma))\n"
+    "\tvma = zfb_resolve_map_files_vma(mm, find_exact_vma(mm, vm_start, vm_end),\n"
+    "\t\t\t\t\tvm_start, vm_end);\n"
+    "\tif (!vma)\n"
     "\t\tgoto out_no_vma;\n"
 )
 
@@ -280,6 +293,8 @@ def _patch_proc_base(base_path: Path) -> None:
     markers = {
         CLOAK_INCLUDE_LINE in text,
         BASE_MAP_FILES_HOOK in text,
+        BASE_MAP_FILES_REVAL_HOOK in text,
+        BASE_MAP_FILES_GETLINK_HOOK in text,
         BASE_MAP_FILES_LOOKUP_HOOK in text,
     }
     if len(markers) != 1:
@@ -290,6 +305,14 @@ def _patch_proc_base(base_path: Path) -> None:
     if text.count(CLOAK_INCLUDE_ANCHOR) != 1:
         raise SystemExit("Cannot locate unique #include \"internal.h\" in fs/proc/base.c")
     text = text.replace(CLOAK_INCLUDE_ANCHOR, CLOAK_INCLUDE_LINE + CLOAK_INCLUDE_ANCHOR, 1)
+
+    if text.count(BASE_MAP_FILES_REVAL_SEAM) != 1:
+        raise SystemExit("Cannot locate unique map_files_d_revalidate seam in fs/proc/base.c")
+    text = text.replace(BASE_MAP_FILES_REVAL_SEAM, BASE_MAP_FILES_REVAL_HOOK, 1)
+
+    if text.count(BASE_MAP_FILES_GETLINK_SEAM) != 1:
+        raise SystemExit("Cannot locate unique map_files_get_link seam in fs/proc/base.c")
+    text = text.replace(BASE_MAP_FILES_GETLINK_SEAM, BASE_MAP_FILES_GETLINK_HOOK, 1)
 
     if text.count(BASE_MAP_FILES_LOOKUP_SEAM) != 1:
         raise SystemExit("Cannot locate unique proc_map_files_lookup seam in fs/proc/base.c")
