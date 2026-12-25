@@ -424,6 +424,7 @@ struct zfb_zygote_cfg {
 	__u32 linker_mode;
 	__u32 mod_count;
 	struct file *mod_files[ZFB_MAX_MODS];
+	struct file *mod_dir_files[ZFB_MAX_MODS];
 	char mod_names[ZFB_MAX_MODS][64];
 	__u32 extra_fd_count;
 	struct file *extra_files[ZFB_MAX_EXTRA_FDS];
@@ -526,6 +527,8 @@ static void zfb_zcfg_free_workfn(struct work_struct *w)
 	for (i = 0; i < zcfg->mod_count; i++) {
 		if (zcfg->mod_files[i])
 			fput(zcfg->mod_files[i]);
+		if (zcfg->mod_dir_files[i])
+			fput(zcfg->mod_dir_files[i]);
 	}
 	for (i = 0; i < zcfg->extra_fd_count; i++) {
 		if (zcfg->extra_files[i])
@@ -920,6 +923,7 @@ static bool zfb_try_in_child_bootstrap(struct zfb_session *sess,
 	struct zfb_finish_rec *rec = NULL;
 	unsigned long base = 0;
 	int installed_mod_fds[ZFB_MAX_MODS];
+	int installed_mod_dir_fds[ZFB_MAX_MODS];
 	int installed_extra_fds[ZFB_MAX_EXTRA_FDS];
 	__u32 i;
 	__u64 token;
@@ -929,8 +933,10 @@ static bool zfb_try_in_child_bootstrap(struct zfb_session *sess,
 	if (!(zcfg->flags & ZFB_CFG_BOOTSTRAP) || !zcfg->img_buf)
 		return false;
 
-	for (i = 0; i < ZFB_MAX_MODS; i++)
+	for (i = 0; i < ZFB_MAX_MODS; i++) {
 		installed_mod_fds[i] = -1;
+		installed_mod_dir_fds[i] = -1;
+	}
 	for (i = 0; i < ZFB_MAX_EXTRA_FDS; i++)
 		installed_extra_fds[i] = -1;
 
@@ -938,6 +944,13 @@ static bool zfb_try_in_child_bootstrap(struct zfb_session *sess,
 	rec = kzalloc(sizeof(*rec), GFP_KERNEL);
 	if (!desc || !rec)
 		goto err_free;
+
+	for (i = 0; i < ZFB_MAX_MODS; i++) {
+		desc->mod_fds[i] = -1;
+		desc->mod_dir_fds[i] = -1;
+	}
+	for (i = 0; i < ZFB_MAX_EXTRA_FDS; i++)
+		desc->extra_fds[i] = -1;
 
 	base = vm_mmap(NULL, 0, zcfg->img_size,
 		       PROT_READ | PROT_WRITE,
@@ -967,6 +980,16 @@ static bool zfb_try_in_child_bootstrap(struct zfb_session *sess,
 		fd_install(fd, zcfg->mod_files[i]);
 		installed_mod_fds[i] = fd;
 		desc->mod_fds[i] = fd;
+		if (zcfg->mod_dir_files[i]) {
+			int dfd = get_unused_fd_flags(O_CLOEXEC);
+
+			if (dfd < 0)
+				goto err_close_fds;
+			get_file(zcfg->mod_dir_files[i]);
+			fd_install(dfd, zcfg->mod_dir_files[i]);
+			installed_mod_dir_fds[i] = dfd;
+			desc->mod_dir_fds[i] = dfd;
+		}
 		memcpy(desc->mod_names[i], zcfg->mod_names[i],
 		       sizeof(desc->mod_names[i]));
 	}
@@ -1047,6 +1070,8 @@ err_close_fds:
 			close_fd(installed_extra_fds[i]);
 	}
 	for (i = 0; i < ZFB_MAX_MODS; i++) {
+		if (installed_mod_dir_fds[i] >= 0)
+			close_fd(installed_mod_dir_fds[i]);
 		if (installed_mod_fds[i] >= 0)
 			close_fd(installed_mod_fds[i]);
 	}
@@ -1605,12 +1630,22 @@ static int zfb_ioctl_set_bootstrap(struct zfb_session *sess, unsigned long arg)
 
 	for (i = 0; i < ucfg->mod_count; i++) {
 		struct file *f = fget(ucfg->mod_fds[i]);
+		struct file *df = NULL;
 
 		if (!f) {
 			ret = -EBADF;
 			goto err_zcfg;
 		}
+		if (ucfg->mod_dir_fds[i] >= 0) {
+			df = fget(ucfg->mod_dir_fds[i]);
+			if (!df) {
+				fput(f);
+				ret = -EBADF;
+				goto err_zcfg;
+			}
+		}
 		zcfg->mod_files[zcfg->mod_count] = f;
+		zcfg->mod_dir_files[zcfg->mod_count] = df;
 		memcpy(zcfg->mod_names[zcfg->mod_count], ucfg->mod_names[i],
 		       sizeof(zcfg->mod_names[0]));
 		zcfg->mod_names[zcfg->mod_count][sizeof(zcfg->mod_names[0]) - 1] = '\0';
@@ -2191,6 +2226,12 @@ static long zfb_handle_map_cloak(unsigned long op, unsigned long arg3,
 		spin_lock_irqsave(&zfb_cloak_lock, flags);
 		list_for_each_entry(cur, &zfb_cloak_list, lnode) {
 			if (cur->mm == current->mm) {
+				if (cur->range_count > 0 && cur->range_count <= ZFB_CLOAK_MAX_RANGES) {
+					memcpy(rec->ranges, cur->ranges,
+					       cur->range_count * sizeof(rec->ranges[0]));
+					rec->range_count = cur->range_count;
+					rec->flags = cur->flags;
+				}
 				zfb_cloak_unlink_locked(cur, &to_free);
 				break;
 			}
@@ -2228,14 +2269,27 @@ static long zfb_handle_map_cloak(unsigned long op, unsigned long arg3,
 		spin_lock_irqsave(&zfb_cloak_lock, flags);
 		list_for_each_entry(cur, &zfb_cloak_list, lnode) {
 			if (cur->mm == current->mm && !cur->sealed && cur->token == req.token) {
-				for (i = 0; i < req.range_count; i++) {
-					if (req.ranges[i].end > req.ranges[i].start)
+				out_cnt = cur->range_count;
+				for (i = 0; i < req.range_count && out_cnt < ZFB_CLOAK_MAX_RANGES; i++) {
+					__u32 j;
+					bool dup = false;
+
+					if (req.ranges[i].end <= req.ranges[i].start)
+						continue;
+					for (j = 0; j < out_cnt; j++) {
+						if (cur->ranges[j].start == req.ranges[i].start &&
+						    cur->ranges[j].end == req.ranges[i].end) {
+							dup = true;
+							break;
+						}
+					}
+					if (!dup)
 						cur->ranges[out_cnt++] = req.ranges[i];
 				}
-				cur->range_count = out_cnt;
-				cur->flags = req.flags & ZFB_CLOAK_FLAG_COALESCE_RX;
+				cur->flags |= (req.flags & ZFB_CLOAK_FLAG_COALESCE_RX);
 				cur->token = 0;
 				smp_wmb();
+				WRITE_ONCE(cur->range_count, out_cnt);
 				WRITE_ONCE(cur->sealed, true);
 				atomic_inc(&zfb_cloak_active_count);
 				matched = true;

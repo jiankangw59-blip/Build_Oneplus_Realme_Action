@@ -125,6 +125,7 @@ struct zfb_child_desc {
 	__u32 uid_flags;
 	__u32 mod_count;
 	__s32 mod_fds[ZFB_MAX_MODS];
+	__s32 mod_dir_fds[ZFB_MAX_MODS];
 	char  mod_names[ZFB_MAX_MODS][64];
 	__u32 extra_fd_count;
 	__u32 _pad0;
@@ -154,6 +155,7 @@ struct zfb_bootstrap_cfg {
 	__u32 mod_count;
 	__u32 extra_fd_count;
 	__s32 mod_fds[ZFB_MAX_MODS];
+	__s32 mod_dir_fds[ZFB_MAX_MODS];
 	char  mod_names[ZFB_MAX_MODS][64];
 	__s32 extra_fds[ZFB_MAX_EXTRA_FDS];
 	char  extra_tags[ZFB_MAX_EXTRA_FDS][32];
