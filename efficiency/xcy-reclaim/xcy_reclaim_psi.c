@@ -20,7 +20,7 @@ static int xcy_reclaim_psi_wake(wait_queue_entry_t *wait, unsigned int mode,
 int xcy_reclaim_psi_start(struct xcy_reclaim_psi *monitor, struct file *publisher,
 			 struct work_struct *work)
 {
-	char threshold[] = "some 150000 1000000";
+	char threshold[] = "some 50000 1000000";
 	struct psi_trigger *trigger;
 
 	trigger = psi_trigger_create(&psi_system, threshold, PSI_MEM, publisher, NULL);

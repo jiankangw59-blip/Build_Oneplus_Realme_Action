@@ -148,9 +148,14 @@ static uint64_t group_pss(const struct xcy_reclaim_plan *plan,
 		    row->pss_kb > (uint64_t)XCY_RECLAIM_INT64_MAX - total)
 			return 0;
 		total += row->pss_kb;
-		/* Framework PSS can include swap. Bound the reclaim estimate by
-		 * the process RSS captured with this same identity and PSS sample. */
-		resident += row->pss_kb < row->rss_kb ? row->pss_kb : row->rss_kb;
+		/* Framework PSS can include swap. Credit resident RSS plus a
+		 * conservative 4:1 compressed-RAM estimate for swapped pages so
+		 * killing one large swapped-out app does not cascade into extra
+		 * kills in the same round. */
+		if (row->pss_kb <= row->rss_kb)
+			resident += row->pss_kb;
+		else
+			resident += row->rss_kb + (row->pss_kb - row->rss_kb) / 4;
 	}
 	*reclaim_kb = resident;
 	return total;
@@ -200,12 +205,16 @@ int xcy_reclaim_plan_pick(const struct xcy_reclaim_plan *plan,
 		rank[i].age_ms = now_ms - observed.background_since_ms;
 		rank[i].recent = observed.recent;
 	}
-	/* Rank only the remaining entries from the same PSS snapshot. */
+	/* Rank only the remaining entries from the same PSS snapshot.
+	 * Cap non-urgent rounds to at most 2 packages and rely on the 3 s
+	 * feedback check if further relief is still needed. */
 	while ((i = xcy_reclaim_rank(rank, plan->group_count, needed_kb > urgent_above_kb)) != SIZE_MAX) {
 		batch->picks[batch->count++] = (struct xcy_reclaim_pick){
 			.reclaim_kb = rank[i].reclaim_kb, .group = i,
 		};
 		if (rank[i].reclaim_kb >= needed_kb)
+			break;
+		if (needed_kb <= urgent_above_kb && batch->count >= 2)
 			break;
 		needed_kb -= rank[i].reclaim_kb;
 		rank[i].valid = false;

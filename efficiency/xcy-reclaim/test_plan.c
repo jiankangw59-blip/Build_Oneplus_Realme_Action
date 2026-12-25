@@ -91,12 +91,15 @@ int main(void)
 	assert(!xcy_reclaim_plan_pick(&plan, &initial, &pss, 150000, background, &recent, 1100, 2000, &batch));
 	assert(batch.count == 2 && batch.picks[0].group == 1 && batch.picks[1].group == 0);
 	assert(batch.picks[1].reclaim_kb == 1000);
-	/* High Framework PSS can come from swapped pages. Resident limits for
-	 * each PID keep this group's budget well below its 1000 KiB rank. */
+	/* High Framework PSS can come from swapped pages. Credit RSS plus a
+	 * conservative 4:1 compressed-RAM share of swap:
+	 * pid 21: 20 + (200 - 20)/4 = 65; pid 20: 300 + (800 - 300)/4 = 425 => 490. */
 	measured_rows[0].rss_kb = 20;
 	measured_rows[2].rss_kb = 300;
+	assert(!xcy_reclaim_plan_pick(&plan, &initial, &pss, 150000, background, &recent, 480, 0, &batch));
+	assert(batch.count == 1 && batch.picks[0].group == 0 && batch.picks[0].reclaim_kb == 490);
 	assert(!xcy_reclaim_plan_pick(&plan, &initial, &pss, 150000, background, &recent, 700, 0, &batch));
-	assert(batch.count == 2 && batch.picks[0].group == 0 && batch.picks[0].reclaim_kb == 320);
+	assert(batch.count == 2 && batch.picks[0].group == 0 && batch.picks[0].reclaim_kb == 490);
 	assert(batch.picks[1].group == 1 && batch.picks[1].reclaim_kb == 600);
 	measured_rows[0] = initial_rows[2];
 	measured_rows[2] = initial_rows[0];
