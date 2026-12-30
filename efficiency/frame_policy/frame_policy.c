@@ -1383,9 +1383,17 @@ static void scene_feedback_changed(u64 epoch)
 		irq_work_queue(&scene_irq_work);
 }
 
+#if IS_ENABLED(CONFIG_HMBIRD_SCHED)
+extern int hmbird_register_state_cb(void (*cb)(bool active));
+#endif
+static atomic_t hmbird_active = ATOMIC_INIT(0);
+static unsigned int walt_retry_count;
+static void walt_retry_workfn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(walt_retry_work, walt_retry_workfn);
+
 static inline bool fp_fengchi_owns_game(void)
 {
-	return IS_ENABLED(CONFIG_HMBIRD_SCHED);
+	return IS_ENABLED(CONFIG_HMBIRD_SCHED) && atomic_read(&hmbird_active) != 0;
 }
 
 static bool gpu_aux_allowed(void)
@@ -1586,6 +1594,13 @@ out:
 			configured && source_valid && !observe_only() &&
 			(configuration.flags & FP_CPU) && scene_profile &&
 			epoch == READ_ONCE(generation), epoch, &generation);
+	if (fp_scene_aux_walt_deferred() && walt_retry_count < 3 && READ_ONCE(policy_wq)) {
+		walt_retry_count++;
+		mod_delayed_work(policy_wq, &walt_retry_work, msecs_to_jiffies(200));
+	} else {
+		walt_retry_count = 0;
+		cancel_delayed_work(&walt_retry_work);
+	}
 	if (scene_active && !display_off && native_scene_feedback() &&
 	    scene_core.demand.capacity != 3 && scene_profile) {
 		const struct fp_scene_aux_cpu *native = native_scene_cpu(0);
@@ -3257,7 +3272,7 @@ static int format_policy_status(char *status, size_t capacity, const struct sab_
 		"features=cpu,scene_pmu,game_frames,game_frames_binder,gpu,gpu_file_credentials,game_relations,fps_per_game,"
 		"scene_table,scene_activity,scene_aux,fas_common_p,fas_tuning,fas_task_util,fas_util_limit_v1,"
 		"scene_feedback_safe_v1,fengchi_handoff\n"
-		"fengchi_game_handoff=%u\n"
+		"fengchi_game_handoff=%u\nhmbird_active=%u\n"
 		"game_pid=%d\nprobe=%u\ngeneration=%llu\napplied_generation=%llu\n"
 		"frames=%llu\nselected_frames=%llu\nframe_errors=%llu\nlevel=%u\n"
 		"qualified_fps=%u\n"
@@ -3297,6 +3312,7 @@ static int format_policy_status(char *status, size_t capacity, const struct sab_
 		(configured && source_valid && source_game && !display_off && fp_fengchi_owns_game()) ? "fengchi" :
 		scene_active ? "scene" : "idle",
 		foreground, fp_fengchi_owns_game() ? 1U : 0U,
+		atomic_read(&hmbird_active) ? 1U : 0U,
 		target ? task_pid_nr(target) : 0, registered, epoch,
 		applied_generation, frames, used, errors, level, fps,
 		fas_steps, fas_late_steps, overflows, fas_effective_mfps, fas_last_adjustment,
@@ -3380,6 +3396,33 @@ long frame_policy_try_prctl(int option, unsigned long arg2, unsigned long arg3,
 	return anon_inode_getfd("[eventfd]", &policy_ops, NULL, O_RDWR | O_CLOEXEC);
 }
 
+static void walt_retry_workfn(struct work_struct *work)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&frame_lock, flags);
+	generation++;
+	spin_unlock_irqrestore(&frame_lock, flags);
+	if (READ_ONCE(configured) && READ_ONCE(policy_wq))
+		queue_work(policy_wq, &control_work);
+}
+
+#if IS_ENABLED(CONFIG_HMBIRD_SCHED)
+static void fp_on_hmbird_state(bool active)
+{
+	unsigned long flags;
+	int next = active ? 1 : 0;
+
+	if (atomic_xchg(&hmbird_active, next) == next)
+		return;
+	spin_lock_irqsave(&frame_lock, flags);
+	generation++;
+	spin_unlock_irqrestore(&frame_lock, flags);
+	if (READ_ONCE(configured) && READ_ONCE(policy_wq))
+		queue_work(policy_wq, &control_work);
+}
+#endif
+
 static int __init frame_policy_init(void)
 {
 	int error;
@@ -3401,6 +3444,9 @@ static int __init frame_policy_init(void)
 		return error;
 	}
 	atomic_set(&policy_ready, 1);
+#if IS_ENABLED(CONFIG_HMBIRD_SCHED)
+	hmbird_register_state_cb(fp_on_hmbird_state);
+#endif
 	return 0;
 }
 module_init(frame_policy_init);
@@ -3445,6 +3491,7 @@ static void __exit frame_policy_exit(void)
 	cancel_work_sync(&scene_work);
 	cancel_delayed_work_sync(&scene_feedback_deadline);
 	cancel_delayed_work_sync(&expire_work);
+	cancel_delayed_work_sync(&walt_retry_work);
 	destroy_workqueue(policy_wq);
 	policy_wq = NULL;
 }

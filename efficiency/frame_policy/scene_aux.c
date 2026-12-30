@@ -6,12 +6,14 @@
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/vmalloc.h>
 #include "scene_aux.h"
 #include "scene_aux_plan.h"
 
 struct aux_lease {
 	struct file *file;
+	char path[96];
 	int original, last;
 	bool owned, conflict;
 };
@@ -24,6 +26,7 @@ struct aux_runtime {
 	const u64 *current_generation;
 	u64 expected_generation;
 	bool canceled;
+	bool walt_deferred;
 };
 
 static struct aux_runtime *runtime;
@@ -101,6 +104,45 @@ static int write_value(struct aux_lease *lease, int value)
 	return 0;
 }
 
+static bool aux_gov_is_walt(u32 cpu)
+{
+	struct cpufreq_policy *policy;
+	bool walt = false;
+
+	if (!runtime || cpu >= runtime->table->cpu_count)
+		return false;
+	policy = cpufreq_cpu_get(runtime->table->cpu_ids[cpu]);
+	if (!policy)
+		return false;
+	walt = policy->governor && !strcmp(policy->governor->name, "walt");
+	cpufreq_cpu_put(policy);
+	return walt;
+}
+
+static bool aux_reopen_walt(struct aux_lease *lease, u32 knob)
+{
+	const struct cred *saved;
+	struct file *fresh;
+
+	if (knob >= FP_AUX_KNOB_CORE_ENABLE || !lease->path[0] || !lease->file)
+		return false;
+	saved = override_creds(lease->file->f_cred);
+	fresh = filp_open(lease->path, O_RDWR | O_NOFOLLOW, 0);
+	revert_creds(saved);
+	if (IS_ERR(fresh))
+		return false;
+	if ((fresh->f_mode & (FMODE_READ | FMODE_WRITE)) != (FMODE_READ | FMODE_WRITE) ||
+	    strcmp(file_inode(fresh)->i_sb->s_type->name, "sysfs")) {
+		fput(fresh);
+		return false;
+	}
+	fput(lease->file);
+	lease->file = fresh;
+	lease->owned = false;
+	lease->conflict = false;
+	return true;
+}
+
 static int scalar(u32 cpu, u32 knob, bool wanted, int desired)
 {
 	struct aux_lease *lease = &runtime->leases[cpu][knob];
@@ -109,6 +151,23 @@ static int scalar(u32 cpu, u32 knob, bool wanted, int desired)
 	if (!lease->file || (!wanted && !lease->owned))
 		return 0;
 	error = read_value(lease, knob, &observed);
+	if (error && knob < FP_AUX_KNOB_CORE_ENABLE &&
+	    (error == -ENODEV || error == -ENOENT)) {
+		if (!wanted) {
+			/* Governor switched (e.g. walt -> scx) and tore down old walt sysfs. */
+			lease->owned = false;
+			lease->conflict = false;
+			return 0;
+		}
+		if (aux_reopen_walt(lease, knob)) {
+			error = read_value(lease, knob, &observed);
+		} else if (!aux_gov_is_walt(cpu)) {
+			lease->owned = false;
+			lease->conflict = false;
+			runtime->walt_deferred = true;
+			return 0;
+		}
+	}
 	if (error) {
 		fault(error, "aux_read", cpu, knob);
 		return error;
@@ -140,6 +199,15 @@ static int scalar(u32 cpu, u32 knob, bool wanted, int desired)
 			error = -EIO;
 		}
 		if (error) {
+			if (knob < FP_AUX_KNOB_CORE_ENABLE &&
+			    (error == -ENODEV || error == -ENOENT) &&
+			    (!wanted || !aux_gov_is_walt(cpu))) {
+				lease->owned = false;
+				lease->conflict = false;
+				if (wanted)
+					runtime->walt_deferred = true;
+				return 0;
+			}
 			if (!runtime->canceled)
 				fault(error, "aux_write", cpu, knob);
 			return error;
@@ -307,7 +375,8 @@ void fp_scene_aux_exit(void)
 	runtime = NULL;
 }
 
-static int validate_file(struct file *file, u32 cpu, u32 knob, char *buffer)
+static int validate_file(struct file *file, u32 cpu, u32 knob, char *buffer,
+			 char *out_path, size_t out_cap)
 {
 	static const char *const governor[] = {
 		"up_rate_limit_us", "down_rate_limit_us", "hispeed_freq", "boost",
@@ -325,7 +394,13 @@ static int validate_file(struct file *file, u32 cpu, u32 knob, char *buffer)
 		scnprintf(expected, sizeof(expected), "/sys/devices/system/cpu/cpu%u/core_ctl/%s",
 			cpu, controller[knob - FP_AUX_KNOB_CORE_ENABLE]);
 	actual = d_path(&file->f_path, buffer, PAGE_SIZE);
-	return IS_ERR(actual) ? PTR_ERR(actual) : strcmp(actual, expected) ? -EINVAL : 0;
+	if (IS_ERR(actual))
+		return PTR_ERR(actual);
+	if (strcmp(actual, expected))
+		return -EINVAL;
+	if (out_path && out_cap)
+		strscpy(out_path, expected, out_cap);
+	return 0;
 }
 
 static int prepare(struct fp_scene_aux_table *next, const struct fp_scene_table *scene,
@@ -387,7 +462,8 @@ static int prepare(struct fp_scene_aux_table *next, const struct fp_scene_table 
 				break;
 			}
 			if (!test_files)
-				error = validate_file(lease->file, next->cpu_ids[i], j, path);
+				error = validate_file(lease->file, next->cpu_ids[i], j, path,
+						      lease->path, sizeof(lease->path));
 			if (!error)
 				error = read_value(lease, j, &value);
 			if (!error && j >= FP_AUX_KNOB_CORE_MIN && value > cores)
@@ -479,6 +555,7 @@ void fp_scene_aux_apply(const char *package, bool game, bool off, bool inactive,
 	runtime->current_generation = profile ? current_generation : NULL;
 	runtime->expected_generation = expected_generation;
 	runtime->canceled = false;
+	runtime->walt_deferred = false;
 	if (!profile) {
 		release_all();
 		return;
@@ -512,6 +589,11 @@ void fp_scene_aux_apply(const char *package, bool game, bool off, bool inactive,
 		release_all();
 	}
 	runtime->current_generation = NULL;
+}
+
+bool fp_scene_aux_walt_deferred(void)
+{
+	return runtime && runtime->walt_deferred;
 }
 
 bool fp_scene_aux_activity_needed(const char *package, bool game, bool off, bool allowed)

@@ -30,6 +30,7 @@ int fp_scene_aux_clear(void);
 void fp_scene_aux_exit(void);
 void fp_scene_aux_apply(const char *package, bool game, bool off, bool inactive, bool allowed,
 		u64 expected_generation, const u64 *current_generation);
+bool fp_scene_aux_walt_deferred(void);
 bool fp_scene_aux_activity_needed(const char *package, bool game, bool off, bool allowed);
 void fp_scene_aux_status(struct fp_aux_status *status);
 const struct fp_scene_aux_profile *fp_scene_aux_current(void);

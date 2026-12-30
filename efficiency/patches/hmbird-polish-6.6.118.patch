@@ -28,6 +28,78 @@
  	if (heartbeat) {
  		heartbeat = 0;
  		WRITE_ONCE(next_hb, jiffies + HEARTBEAT_TIMEOUT);
+@@ -3585,6 +3586,62 @@
+ 	cpu_hotplug_enable();
+ }
+ 
++#define HMBIRD_MAX_STATE_CBS 4
++static DEFINE_SPINLOCK(hmbird_state_cb_lock);
++static void (*hmbird_state_cbs[HMBIRD_MAX_STATE_CBS])(bool active);
++static bool hmbird_last_notified_state;
++
++int hmbird_register_state_cb(void (*cb)(bool active))
++{
++	unsigned long flags;
++	unsigned int i;
++	bool active;
++
++	if (!cb)
++		return -EINVAL;
++	spin_lock_irqsave(&hmbird_state_cb_lock, flags);
++	for (i = 0; i < HMBIRD_MAX_STATE_CBS; i++) {
++		if (hmbird_state_cbs[i] == cb) {
++			active = hmbird_last_notified_state;
++			spin_unlock_irqrestore(&hmbird_state_cb_lock, flags);
++			cb(active);
++			return 0;
++		}
++	}
++	for (i = 0; i < HMBIRD_MAX_STATE_CBS; i++) {
++		if (!hmbird_state_cbs[i]) {
++			hmbird_state_cbs[i] = cb;
++			active = hmbird_last_notified_state;
++			spin_unlock_irqrestore(&hmbird_state_cb_lock, flags);
++			cb(active);
++			return 0;
++		}
++	}
++	spin_unlock_irqrestore(&hmbird_state_cb_lock, flags);
++	return -ENOSPC;
++}
++
++static void hmbird_notify_state_cbs(bool active)
++{
++	void (*cbs[HMBIRD_MAX_STATE_CBS])(bool active);
++	unsigned long flags;
++	unsigned int i;
++
++	spin_lock_irqsave(&hmbird_state_cb_lock, flags);
++	if (hmbird_last_notified_state == active) {
++		spin_unlock_irqrestore(&hmbird_state_cb_lock, flags);
++		return;
++	}
++	hmbird_last_notified_state = active;
++	memcpy(cbs, hmbird_state_cbs, sizeof(cbs));
++	spin_unlock_irqrestore(&hmbird_state_cb_lock, flags);
++
++	for (i = 0; i < HMBIRD_MAX_STATE_CBS; i++) {
++		if (cbs[i])
++			cbs[i](active);
++	}
++}
++
+ static void scheduler_switch_done(bool final_state)
+ {
+ 	/* set scx_enable again, switch may fail. */
+@@ -3596,6 +3653,8 @@
+ 		hb_timer_start();
+ 	else
+ 		hb_timer_exit();
++
++	hmbird_notify_state_cbs(final_state);
+ }
+ 
+ /**
 --- a/kernel/sched/hmbird/hmbird_sched_proc.c
 +++ b/kernel/sched/hmbird/hmbird_sched_proc.c
 @@ -205,10 +205,13 @@
@@ -47,3 +119,23 @@
  	}
  	return count;
  }
+@@ -285,7 +288,8 @@
+ 	}
+ 
+ 	if ((enable_tmp != 0 && enable_tmp != 1) || (frame_per_sec_tmp != 30 && frame_per_sec_tmp
+-			!= 60 && frame_per_sec_tmp != 90 && frame_per_sec_tmp != 120) ||
++			!= 60 && frame_per_sec_tmp != 90 && frame_per_sec_tmp != 120 &&
++			frame_per_sec_tmp != 144 && frame_per_sec_tmp != 165) ||
+ 			(yield_headroom_tmp < 1 || yield_headroom_tmp > 20)) {
+ 		kfree(data);
+ 		return -EINVAL;
+--- a/kernel/sched/hmbird/hmbird_util_track.c
++++ b/kernel/sched/hmbird/hmbird_util_track.c
+@@ -518,6 +518,7 @@
+ 		hmbird_update_task_ravg(rq->curr, rq, TASK_UPDATE, wc);
+ 	}
+ 
++	update_rq_clock(cpu_rq(0));
+ 	cpufreq_update_util(cpu_rq(0), HMBIRD_CPUFREQ_WINDOW_ROLLOVER);
+ 	spin_lock_irqsave(&new_sched_ravg_window_lock, flags);
+ 	if (unlikely(new_hmbird_sched_ravg_window != hmbird_sched_ravg_window)) {

@@ -362,9 +362,14 @@ static void stop_game(void)
 	game_finalized = false;
 }
 
+#if IS_ENABLED(CONFIG_HMBIRD_SCHED)
+extern int hmbird_register_state_cb(void (*cb)(bool active));
+#endif
+static atomic_t hmbird_active = ATOMIC_INIT(0);
+
 static inline bool aff_fengchi_owns_game(void)
 {
-	return IS_ENABLED(CONFIG_HMBIRD_SCHED);
+	return IS_ENABLED(CONFIG_HMBIRD_SCHED) && atomic_read(&hmbird_active) != 0;
 }
 
 static void start_game(struct task_struct *task, const char *process)
@@ -1237,7 +1242,7 @@ static ssize_t control_read(struct file *file, char __user *user,
 		"wire_lines=%u\nstored_rules=%u\nprofiles=%u\nprofile_bindings=%u\n"
 		"adaptive=%s\nforeground=%s\ndisplay_off=%u\ncontext_switches=%u\nadapted=%ld\n"
 		"game_tgid=%d\ngame_top=%d,%d,%d\ngame_samples=%u\ngame_finalized=%u\n"
-		"fengchi_game_handoff=%u\n"
+		"fengchi_game_handoff=%u\nhmbird_active=%u\n"
 		"snapshot_capacity=%u\nsnapshot_growths=%u\nscene_group_capacity=%u\n"
 		"scene_captured_groups=%u\nscene_captured_threads=%u\nexit_skipped=%ld\n",
 		revision, policy ? policy->count : 0, validated, lease_count,
@@ -1254,6 +1259,7 @@ static ssize_t control_read(struct file *file, char __user *user,
 		game_rank[1] ? task_pid_nr(game_rank[1]) : 0,
 		game_rank[2] ? task_pid_nr(game_rank[2]) : 0, game_passes, game_finalized,
 		aff_fengchi_owns_game() ? 1U : 0U,
+		atomic_read(&hmbird_active) ? 1U : 0U,
 		snapshot.capacity, snapshot.growths, scene_groups.capacity,
 		scene_captured_groups, scene_captured_threads, atomic_long_read(&exit_skipped));
 	mutex_unlock(&policy_lock);
@@ -1289,6 +1295,48 @@ long ace6_affinity_try_prctl(int option, unsigned long arg2, unsigned long arg3,
 	return anon_inode_getfd("[eventfd]", &control_ops, NULL, O_RDWR | O_CLOEXEC);
 }
 
+#if IS_ENABLED(CONFIG_HMBIRD_SCHED)
+static void hmbird_workfn(struct work_struct *work)
+{
+	struct thread_lease *lease;
+	struct hlist_node *tmp;
+	unsigned int bucket;
+	char name[PROCESS_NAME_LEN];
+
+	mutex_lock(&policy_lock);
+	if (!enabled || !policy || !scene || !scene->game || scene->display_off ||
+	    !scene->foreground[0])
+		goto out;
+	if (aff_fengchi_owns_game()) {
+		stop_game();
+		hash_for_each_safe(leases, bucket, tmp, lease, node) {
+			if (process_name(lease->task, name) &&
+			    !strcmp(scene->foreground, name))
+				restore_lease(lease);
+		}
+	} else if (!capture_snapshot(&scene_groups, NULL, NULL, true)) {
+		if (!capture_snapshot(&snapshot, NULL, scene, true))
+			apply_snapshot(NULL, true);
+		release_snapshot(&snapshot);
+		release_snapshot(&scene_groups);
+	}
+out:
+	mutex_unlock(&policy_lock);
+}
+
+static DECLARE_WORK(hmbird_work, hmbird_workfn);
+
+static void aff_on_hmbird_state(bool active)
+{
+	int next = active ? 1 : 0;
+
+	if (atomic_xchg(&hmbird_active, next) == next)
+		return;
+	if (READ_ONCE(affinity_ready) && affinity_wq)
+		queue_work(affinity_wq, &hmbird_work);
+}
+#endif
+
 static int __init affinity_init(void)
 {
 	unsigned int i;
@@ -1322,6 +1370,9 @@ static int __init affinity_init(void)
 			goto unregister;
 	}
 	atomic_set(&affinity_ready, 1);
+#if IS_ENABLED(CONFIG_HMBIRD_SCHED)
+	hmbird_register_state_cb(aff_on_hmbird_state);
+#endif
 	return 0;
 unregister:
 	while (i--)
@@ -1347,6 +1398,9 @@ static void __exit affinity_exit(void)
 	release_policy();
 	mutex_unlock(&policy_lock);
 	cancel_delayed_work_sync(&game_work);
+#if IS_ENABLED(CONFIG_HMBIRD_SCHED)
+	cancel_work_sync(&hmbird_work);
+#endif
 	destroy_workqueue(affinity_wq);
 	kfree(scene);
 	kvfree(game_next);
