@@ -179,11 +179,16 @@ def verify(args):
         # Keep every other task field and the entire OEM rq layout exact.
         task = expected_layouts["task_struct"]
         members = list(task["members"])
-        reserved3 = {"name": "android_kabi_reserved3", "offset_bits": 28736,
-                     "bitfield_bits": 0, "type": "int:unsigned long long:8:64"}
-        members[members.index(reserved3)] = {**reserved3, "name": "", "type": "union::8"}
-        expected_layouts["task_struct"] = {**task, "members": members}
         if args.hmbird:
+            # HMBIRD disables CONFIG_SLIM_SCHED: slot 1 holds dmabuf_info (union::8),
+            # while slots 2 (28672) and 3 (28736) remain android_kabi_reserved2/3.
+            kabi2 = {"name": "", "offset_bits": 28672,
+                     "bitfield_bits": 0, "type": "union::8"}
+            members[members.index(kabi2)] = {
+                **kabi2, "name": "android_kabi_reserved2",
+                "type": "int:unsigned long long:8:64"
+            }
+            expected_layouts["task_struct"] = {**task, "members": members}
             # HMBIRD (OGKI) keeps struct rq size/offsets identical, restoring KABI
             # slot 1 at bit 30464 from union scx_rq* back to android_kabi_reserved1.
             rq = expected_layouts["rq"]
@@ -195,6 +200,11 @@ def verify(args):
                 "type": "int:unsigned long long:8:64"
             }
             expected_layouts["rq"] = {**rq, "members": rq_members}
+        else:
+            reserved3 = {"name": "android_kabi_reserved3", "offset_bits": 28736,
+                         "bitfield_bits": 0, "type": "int:unsigned long long:8:64"}
+            members[members.index(reserved3)] = {**reserved3, "name": "", "type": "union::8"}
+            expected_layouts["task_struct"] = {**task, "members": members}
     actual = btf.layouts(expected_layouts)
     from memory_layout import verify_memory_layouts
     memory_failures, memory_actual = verify_memory_layouts(btf, scan_control)
