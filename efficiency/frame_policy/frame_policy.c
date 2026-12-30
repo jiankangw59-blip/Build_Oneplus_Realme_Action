@@ -1383,8 +1383,15 @@ static void scene_feedback_changed(u64 epoch)
 		irq_work_queue(&scene_irq_work);
 }
 
+static inline bool fp_fengchi_owns_game(void)
+{
+	return IS_ENABLED(CONFIG_HMBIRD_SCHED);
+}
+
 static bool gpu_aux_allowed(void)
 {
+	if (source_game && fp_fengchi_owns_game())
+		return false;
 	return configured && source_valid && (configuration.flags & FP_GPU) &&
 		!observe_only() && !display_off && (source_game || scene_profile || !scene_table);
 }
@@ -1525,6 +1532,13 @@ static void apply_control(struct work_struct *work)
 		reconcile_scene_activity();
 		fp_scene_aux_apply(foreground, true, false, false, false, epoch, &generation);
 		aux_applied = true;
+		if (fp_fengchi_owns_game()) {
+			/* Yield game CPU/GPU frequency & governor ownership to HMBIRD/Fengchi. */
+			last_error = release_gpu_mode();
+			if (last_error)
+				configured = false;
+			goto out;
+		}
 		last_error = start_game();
 	} else {
 		scene_profile = fp_scene_select(scene_table, foreground, source_game,
@@ -3242,7 +3256,8 @@ static int format_policy_status(char *status, size_t capacity, const struct sab_
 		"abi=%u\nconfigured=%u\nobserve=%u\nowner=%s\nforeground=%s\n"
 		"features=cpu,scene_pmu,game_frames,game_frames_binder,gpu,gpu_file_credentials,game_relations,fps_per_game,"
 		"scene_table,scene_activity,scene_aux,fas_common_p,fas_tuning,fas_task_util,fas_util_limit_v1,"
-		"scene_feedback_safe_v1\n"
+		"scene_feedback_safe_v1,fengchi_handoff\n"
+		"fengchi_game_handoff=%u\n"
 		"game_pid=%d\nprobe=%u\ngeneration=%llu\napplied_generation=%llu\n"
 		"frames=%llu\nselected_frames=%llu\nframe_errors=%llu\nlevel=%u\n"
 		"qualified_fps=%u\n"
@@ -3277,8 +3292,12 @@ static int format_policy_status(char *status, size_t capacity, const struct sab_
 		"gpu_aux_satisfied_mask=%x\ngpu_aux_error=%d\ngpu_aux_stage=%s\ngpu_aux_knob=%d\n"
 		"gpu_aux_rollback_error=%d\ngpu_aux_writes=%llu\ngpu_aux_restores=%llu\n"
 		"switches=%llu\nscene_samples=%llu\nlast_error=%d\nlast_error_stage=%s\n",
-		FP_ABI, configured, observe_only(), game_active ? "frame" : scene_active ? "scene" : "idle",
-		foreground, target ? task_pid_nr(target) : 0, registered, epoch,
+		FP_ABI, configured, observe_only(),
+		game_active ? "frame" :
+		(configured && source_valid && source_game && !display_off && fp_fengchi_owns_game()) ? "fengchi" :
+		scene_active ? "scene" : "idle",
+		foreground, fp_fengchi_owns_game() ? 1U : 0U,
+		target ? task_pid_nr(target) : 0, registered, epoch,
 		applied_generation, frames, used, errors, level, fps,
 		fas_steps, fas_late_steps, overflows, fas_effective_mfps, fas_last_adjustment,
 		fas_tuning.mode, fas_tuning.margin_base_mfps, fas_feedback.util_offset_mfps,

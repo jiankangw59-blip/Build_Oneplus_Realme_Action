@@ -362,11 +362,17 @@ static void stop_game(void)
 	game_finalized = false;
 }
 
+static inline bool aff_fengchi_owns_game(void)
+{
+	return IS_ENABLED(CONFIG_HMBIRD_SCHED);
+}
+
 static void start_game(struct task_struct *task, const char *process)
 {
 	struct affinity_match match;
 
-	if (game_leader || !scene || !scene->game || cpumask_empty(&game_top_cpus) ||
+	if (aff_fengchi_owns_game() || game_leader || !scene || !scene->game ||
+	    cpumask_empty(&game_top_cpus) ||
 	    task != task->group_leader || strcmp(scene->foreground, process) ||
 	    !adaptive_in_scope(policy, task, process))
 		return;
@@ -409,7 +415,9 @@ static void apply_task(struct task_struct *task, struct task_struct *parent, con
 	}
 	if (!process && process_name(task, name))
 		process = name;
-	if (policy && policy->count && process && *process) {
+	if (policy && policy->count && process && *process &&
+	    !(aff_fengchi_owns_game() && scene && scene->game && !scene->display_off &&
+	      !strcmp(scene->foreground, process))) {
 		struct affinity_match match;
 
 		get_task_comm(thread, task);
@@ -1229,6 +1237,7 @@ static ssize_t control_read(struct file *file, char __user *user,
 		"wire_lines=%u\nstored_rules=%u\nprofiles=%u\nprofile_bindings=%u\n"
 		"adaptive=%s\nforeground=%s\ndisplay_off=%u\ncontext_switches=%u\nadapted=%ld\n"
 		"game_tgid=%d\ngame_top=%d,%d,%d\ngame_samples=%u\ngame_finalized=%u\n"
+		"fengchi_game_handoff=%u\n"
 		"snapshot_capacity=%u\nsnapshot_growths=%u\nscene_group_capacity=%u\n"
 		"scene_captured_groups=%u\nscene_captured_threads=%u\nexit_skipped=%ld\n",
 		revision, policy ? policy->count : 0, validated, lease_count,
@@ -1244,6 +1253,7 @@ static ssize_t control_read(struct file *file, char __user *user,
 		game_rank[0] ? task_pid_nr(game_rank[0]) : 0,
 		game_rank[1] ? task_pid_nr(game_rank[1]) : 0,
 		game_rank[2] ? task_pid_nr(game_rank[2]) : 0, game_passes, game_finalized,
+		aff_fengchi_owns_game() ? 1U : 0U,
 		snapshot.capacity, snapshot.growths, scene_groups.capacity,
 		scene_captured_groups, scene_captured_threads, atomic_long_read(&exit_skipped));
 	mutex_unlock(&policy_lock);

@@ -183,6 +183,18 @@ def verify(args):
                      "bitfield_bits": 0, "type": "int:unsigned long long:8:64"}
         members[members.index(reserved3)] = {**reserved3, "name": "", "type": "union::8"}
         expected_layouts["task_struct"] = {**task, "members": members}
+        if args.hmbird:
+            # HMBIRD (OGKI) keeps struct rq size/offsets identical, restoring KABI
+            # slot 1 at bit 30464 from union scx_rq* back to android_kabi_reserved1.
+            rq = expected_layouts["rq"]
+            rq_members = list(rq["members"])
+            kabi1 = {"name": "", "offset_bits": 30464,
+                     "bitfield_bits": 0, "type": "union::8"}
+            rq_members[rq_members.index(kabi1)] = {
+                **kabi1, "name": "android_kabi_reserved1",
+                "type": "int:unsigned long long:8:64"
+            }
+            expected_layouts["rq"] = {**rq, "members": rq_members}
     actual = btf.layouts(expected_layouts)
     from memory_layout import verify_memory_layouts
     memory_failures, memory_actual = verify_memory_layouts(btf, scan_control)
@@ -260,6 +272,7 @@ if __name__ == "__main__":
     check.add_argument("--symvers", type=pathlib.Path, required=True)
     check.add_argument("--vmlinux", type=pathlib.Path, required=True)
     check.add_argument("--kernel-version", choices=["6.6.89", "6.6.118"], default="6.6.89")
+    check.add_argument("--hmbird", action="store_true")
     check.add_argument("--output", type=pathlib.Path, required=True)
     quick = commands.add_parser("quick-crc")
     quick.add_argument("--baseline", type=pathlib.Path, required=True)

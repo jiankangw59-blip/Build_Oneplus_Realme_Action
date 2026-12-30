@@ -249,7 +249,7 @@ jobs:
           test "$ZRAM_PATCH" = LZ4KD
           test "$ENABLE_REKERNEL" = true
           test "$ENABLE_ADIOS" = false
-          test "$ENABLE_SCX" = false
+          case "$ENABLE_SCX" in true|false) ;; *) exit 1 ;; esac
           test "$ENABLE_DROIDSPACES" = false
           test '${{ inputs.enable_fuse_bpf_revalidate }}' = true
           python3 -m unittest discover -s efficiency -p test_memory_layout.py
@@ -476,6 +476,9 @@ jobs:
           if [ "${{ env.ENABLE_DROIDSPACES }}" = "true" ]; then
             CACHE_VARIANT="${CACHE_VARIANT}-ds"
           fi
+          if [ "${{ env.ENABLE_SCX }}" = "true" ]; then
+            CACHE_VARIANT="${CACHE_VARIANT}-scx"
+          fi
           if [ "$EFFICIENCY_PROFILE" != off ]; then
             CACHE_VARIANT="${CACHE_VARIANT}-efficiency-${EFFICIENCY_PROFILE}"
           fi
@@ -656,6 +659,12 @@ jobs:
               dos2unix "fengchi_${{env.SCHED_FILE}}.patch"
               patch -p1 -F 3 < "fengchi_${{env.SCHED_FILE}}.patch"
               echo "完美风驰补丁应用完成"
+              HMBIRD_POLISH="${GITHUB_WORKSPACE}/efficiency/patches/hmbird-polish-6.6.118.patch"
+              if [ "${DEVICES_NAME}:${KERNEL_VERSION}" = "oneplus_ace_6:6.6.118" ] && [ -f "$HMBIRD_POLISH" ]; then
+                echo "应用 HMBIRD 精修补丁 (选核修复/日志静默/refcount修复)"
+                patch --batch --forward --fuzz=0 -p1 --dry-run < "$HMBIRD_POLISH"
+                patch --batch --forward --fuzz=0 -p1 < "$HMBIRD_POLISH"
+              fi
             else
               echo "❌ 未匹配到补丁，风驰补丁暂未支持该机型"
               exit 11
@@ -1379,9 +1388,17 @@ jobs:
             cp out/System.map ../preflash/efficiency/System.map
             "$CLANG_DIR/llvm-nm" out/vmlinux > ../preflash/efficiency/kernel-symbols.txt
             "$CLANG_DIR/llvm-objcopy" --dump-section .BTF=../preflash/efficiency/compiled-kernel.btf out/vmlinux
+            KMI_EXTRA_ARGS=""
+            if grep -qx 'CONFIG_HMBIRD_SCHED=y' out/.config; then
+              KMI_EXTRA_ARGS="--hmbird"
+              grep -E '[[:space:]]init_sched_hmbird_class(\.|$)' out/System.map \
+                | tee ../preflash/efficiency/hmbird-init.txt
+              test -s ../preflash/efficiency/hmbird-init.txt
+            fi
             python3 "$WORKDIR/efficiency/kmi_baseline.py" verify \
               --baseline "$WORKDIR/efficiency/kmi/plq110-C16-baseline.json.gz" \
               --symvers "$SYMVERS" --vmlinux out/vmlinux --kernel-version "$KERNEL_VERSION" \
+              $KMI_EXTRA_ARGS \
               --output ../preflash/efficiency/kmi-verification.json
             grep -E ' (start_rekernel|rekernel_netlink_start)(\.|$)' ../preflash/efficiency/kernel-symbols.txt
             grep -E '[[:space:]]__initcall__.*_start_rekernel7$' out/System.map \

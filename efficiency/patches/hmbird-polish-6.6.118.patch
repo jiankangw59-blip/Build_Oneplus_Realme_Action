@@ -1,0 +1,49 @@
+--- a/kernel/sched/hmbird/hmbird.c
++++ b/kernel/sched/hmbird/hmbird.c
+@@ -2920,14 +2920,15 @@
+ 		return cpu;
+ 	}
+ 
+-	/* if the previous CPU is idle, dispatch directly to it */
+-	if (test_and_clear_cpu_idle(prev_cpu) || is_valid_cpu(prev_cpu)) {
++	/* if the previous CPU is idle and still usable, dispatch directly to it */
++	if (is_valid_cpu(prev_cpu) && !prev_cpu_misfit(prev_cpu) &&
++	    test_and_clear_cpu_idle(prev_cpu)) {
+ 		slim_stats_record(SELECT_CPU, 0, 0, 0);
+ 		return prev_cpu;
+ 	}
+ 
+ 	cpu = hmbird_pick_idle_cpu(cpu_possible_mask);
+-	if (is_valid_cpu(prev_cpu)) {
++	if (is_valid_cpu(cpu)) {
+ 		slim_stats_record(SELECT_CPU, 0, 0, 0);
+ 		return cpu;
+ 	}
+@@ -3523,7 +3524,7 @@
+ 	if (!heartbeat_enable)
+ 		goto refill;
+ 
+-	pr_info("<hmbird_sched>: enter timer.\n");
++	pr_debug("<hmbird_sched>: enter timer.\n");
+ 	if (heartbeat) {
+ 		heartbeat = 0;
+ 		WRITE_ONCE(next_hb, jiffies + HEARTBEAT_TIMEOUT);
+--- a/kernel/sched/hmbird/hmbird_sched_proc.c
++++ b/kernel/sched/hmbird/hmbird_sched_proc.c
+@@ -205,10 +205,13 @@
+ 
+ 	for_each_possible_cpu(cpu) {
+ 		policy = cpufreq_cpu_get(cpu);
+-		if (!policy || (cpu != policy->cpu))
++		if (!policy)
+ 			continue;
+-		WARN_ON(show_scaling_governor(policy, saved_gov[cpu]) <= 0);
+-		hmbird_info_systrace("<gov_restore>:save origin gov : %s\n", saved_gov[cpu]);
++		if (cpu == policy->cpu) {
++			WARN_ON(show_scaling_governor(policy, saved_gov[cpu]) <= 0);
++			hmbird_info_systrace("<gov_restore>:save origin gov : %s\n", saved_gov[cpu]);
++		}
++		cpufreq_cpu_put(policy);
+ 	}
+ 	return count;
+ }

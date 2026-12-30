@@ -125,7 +125,10 @@ def configure(kernel, profile="baseline"):
                    "ZRAM_DEF_COMP_LZ4HC", "ZRAM_DEF_COMP_LZ4K", "ZRAM_DEF_COMP_LZ4K_OPLUS",
                    "ZRAM_DEF_COMP_DEFLATE", "ZRAM_DEF_COMP_842", "ZRAM_DEF_COMP_ZSTD"]:
         run(["scripts/config", "--file", str(defconfig), "--disable", option], kernel)
+    hmbird_tree = (kernel / "kernel/sched/hmbird/hmbird.c").is_file()
     for line in fragment.splitlines():
+        if hmbird_tree and line == "CONFIG_SCHED_CLASS_EXT=y":
+            line = "CONFIG_HMBIRD_SCHED=y"
         m = re.fullmatch(r"CONFIG_([A-Z0-9_]+)=(.*)", line)
         if m:
             option, value = m.groups()
@@ -163,8 +166,12 @@ def verify(kernel, report, profile="baseline"):
     version = kernel_version(kernel) if profile == IDLE_PROFILE else None
     idle = idle_source_report(kernel, policy=idle_policy(version)) if version else None
     actual = (kernel / "out/.config").read_text(encoding="utf-8").splitlines()
+    hmbird_tree = (kernel / "kernel/sched/hmbird/hmbird.c").is_file()
     required = [line for line in (HERE / "ace6-baseline.config").read_text(encoding="utf-8").splitlines()
                 if line.startswith("CONFIG_")]
+    if hmbird_tree:
+        required = ["CONFIG_HMBIRD_SCHED=y" if line == "CONFIG_SCHED_CLASS_EXT=y" else line
+                    for line in required]
     required += ["CONFIG_ZRAM=y", "CONFIG_ZSMALLOC=y"]
     if profile in CRYSTAL_PROFILES:
         required = [line for line in required if not line.startswith("CONFIG_ZRAM")]
