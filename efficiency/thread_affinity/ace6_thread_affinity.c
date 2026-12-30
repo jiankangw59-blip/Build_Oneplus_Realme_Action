@@ -1332,7 +1332,7 @@ static void aff_on_hmbird_state(bool active)
 
 	if (atomic_xchg(&hmbird_active, next) == next)
 		return;
-	if (READ_ONCE(affinity_ready) && affinity_wq)
+	if (atomic_read(&affinity_ready) && affinity_wq)
 		queue_work(affinity_wq, &hmbird_work);
 }
 #endif
