@@ -212,28 +212,27 @@ int security_context_str_to_sid_user(const char *scontext, u32 *sid, gfp_t gfp);
         body = re.sub(r"\bsecurity_context_to_sid\(", "security_context_to_sid_user(", body)
         body = re.sub(r"\bsecurity_context_str_to_sid\(", "security_context_str_to_sid_user(", body)
         fs = replace_function(fs, name, body)
-    # Status allocation happens here, outside the shared selector and RCU.
+    # Always execute native selinux_kernel_status_page() first so app UIDs
+    # preserve the exact status_lock acquisition, contention, and init path.
     fs = replace_function(fs, "sel_open_handle_status", """static int sel_open_handle_status(struct inode *inode, struct file *filp)
 {
-	struct page *status;
+	struct page *status = selinux_kernel_status_page();
 
+	if (!status)
+		return -ENOMEM;
 #ifdef CONFIG_KSU_SUSFS
 	if (security_user_query_policy()) {
 		struct page *fake = smp_load_acquire(&fake_status);
 
-		if (!fake) {
+		if (unlikely(!fake)) {
 			initialize_fake_status();
 			fake = smp_load_acquire(&fake_status);
 		}
 		if (!fake)
 			return -ENOMEM;
-		filp->private_data = fake;
-		return 0;
+		status = fake;
 	}
 #endif
-	status = selinux_kernel_status_page();
-	if (!status)
-		return -ENOMEM;
 	filp->private_data = status;
 	return 0;
 }""")
@@ -392,8 +391,18 @@ def verify(kernel, report, objdump, function, object_code, function_code, requir
     require("security_parse_user_context" in ss_obj[1], "Compiled context validation is unreachable")
     require(re.search(r"\b(ldar|ldapr)\b", function_code(ss_obj, "security_user_query_policy")),
             "Snapshot selector lost acquire ordering")
+    status_pre = function(fs, "sel_open_handle_status")
+    require("selinux_kernel_status_page()" in status_pre
+            and "security_user_query_policy()" in status_pre
+            and status_pre.index("selinux_kernel_status_page()")
+                < status_pre.index("security_user_query_policy()"),
+            "Status open bypasses native selinux_kernel_status_page/status_lock")
     status = function_code(fs_obj, "sel_open_handle_status")
-    require("security_user_query_policy" in status and "initialize_fake_status" in status,
-            "Compiled status selection/initialization changed")
+    require("selinux_kernel_status_page" in status
+            and "security_user_query_policy" in status
+            and "initialize_fake_status" in status
+            and status.index("selinux_kernel_status_page")
+                < status.index("security_user_query_policy"),
+            "Compiled status open bypasses native selinux_kernel_status_page/status_lock")
     (report / "sel_open_handle_status.disasm").write_text(status)
     (report / "services-projection-full.disasm").write_text(ss_obj[1])

@@ -226,7 +226,6 @@ static int test_app_zygote_selinux(void) {
     struct selinux_status_t st = {0};
     if (fd >= 0) {
         ssize_t n = pread(fd, &st, sizeof(st), 0);
-        close(fd);
         int pass = (n == (ssize_t)sizeof(st) && st.version == 1 && st.sequence == 0 &&
                     st.enforcing == 1 && st.policyload == 0 && st.deny_unknown == 1);
         char msg[128];
@@ -234,6 +233,40 @@ static int test_app_zygote_selinux(void) {
                  st.version, st.sequence, st.enforcing, st.policyload, st.deny_unknown);
         record(pass, "app_zygote_status_sentinel", msg);
         ok &= pass;
+
+        /* Verify mmap() on /sys/fs/selinux/status returns the exact same sentinel
+         * and enforces upstream Linux 6.6 ABI guards (writable -> EPERM, pgoff/size -> EIO). */
+        long psz = sysconf(_SC_PAGESIZE);
+        void *mp = mmap(NULL, (size_t)psz, PROT_READ, MAP_SHARED, fd, 0);
+        int mpass = 0;
+        if (mp != MAP_FAILED) {
+            const struct selinux_status_t *mst = (const struct selinux_status_t *)mp;
+            mpass = (mst->version == 1 && mst->sequence == 0 &&
+                     mst->enforcing == 1 && mst->policyload == 0 && mst->deny_unknown == 1);
+            munmap(mp, (size_t)psz);
+        }
+        record(mpass, "app_zygote_status_mmap_sentinel", mpass ? "ok" : "mismatch/failed");
+        ok &= mpass;
+
+        errno = 0;
+        void *mw = mmap(NULL, (size_t)psz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        int we = errno;
+        if (mw != MAP_FAILED) munmap(mw, (size_t)psz);
+        int wpass = (mw == MAP_FAILED && (we == EPERM || we == EACCES));
+        snprintf(msg, sizeof(msg), "errno=%d", we);
+        record(wpass, "app_zygote_status_mmap_ro_guard", msg);
+        ok &= wpass;
+
+        errno = 0;
+        void *mo = mmap(NULL, (size_t)psz, PROT_READ, MAP_SHARED, fd, psz);
+        int oe = errno;
+        if (mo != MAP_FAILED) munmap(mo, (size_t)psz);
+        int opass = (mo == MAP_FAILED && oe == EIO);
+        snprintf(msg, sizeof(msg), "errno=%d", oe);
+        record(opass, "app_zygote_status_mmap_pgoff_guard", msg);
+        ok &= opass;
+
+        close(fd);
     } else {
         ok = 0;
         record(0, "app_zygote_status_open", strerror(errno));
