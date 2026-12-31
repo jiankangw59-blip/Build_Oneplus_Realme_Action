@@ -219,7 +219,8 @@ def test_tree(sublevel: str, use_vma_pad: bool = True) -> None:
         assert base_after_1.count("zfb_resolve_map_files_vma(") == 3
         assert base_after_1.count("zfb_vma_is_cloaked(mm, vma)") == 1
         assert base_after_1.count("zfb_vma_coalesced_end(") == 1
-        assert mp_after_1.count("int zfb_do_mprotect(") == 1
+        assert mp_after_1.count("int zfb_do_mprotect(") == 2
+        assert tm_after_1.count("mss.anonymous = 0;") == 1
         # Stock posix-cpu-timers.c must remain completely unmodified
         assert pct_after_1 == MOCK_PCT_C
 

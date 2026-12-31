@@ -110,10 +110,24 @@ static void zfb_cloak_unlink_locked(struct zfb_mm_cloak *rec, struct list_head *
 	hlist_del_rcu(&rec->tgid_hnode);
 	list_del_init(&rec->lnode);
 	if (zfb_cloak_total_count > 0)
-		zfb_cloak_total_count--;
+		WRITE_ONCE(zfb_cloak_total_count, zfb_cloak_total_count - 1);
 	if (rec->active)
 		atomic_dec(&zfb_cloak_active_count);
 	list_add_tail(&rec->dead_node, dead);
+}
+
+static void zfb_cloak_replace_locked(struct zfb_mm_cloak *old,
+				     struct zfb_mm_cloak *new_rec,
+				     struct list_head *dead)
+{
+	hlist_replace_rcu(&old->hnode, &new_rec->hnode);
+	hlist_replace_rcu(&old->tgid_hnode, &new_rec->tgid_hnode);
+	list_replace(&old->lnode, &new_rec->lnode);
+	if (!old->active && new_rec->active)
+		atomic_inc(&zfb_cloak_active_count);
+	else if (old->active && !new_rec->active)
+		atomic_dec(&zfb_cloak_active_count);
+	list_add_tail(&old->dead_node, dead);
 }
 
 static void zfb_cloak_retire_list(struct list_head *dead)
@@ -236,17 +250,40 @@ static inline bool zfb_vma_can_coalesce_pair(struct vm_area_struct *prev,
 	return true;
 }
 
+static inline unsigned long zfb_vma_visible_end(struct vm_area_struct *vma)
+{
+#ifdef VMA_PAD_START
+	return VMA_PAD_START(vma);
+#else
+	return vma->vm_end;
+#endif
+}
+
 static inline struct zfb_mm_cloak *zfb_cloak_find_rcu(struct mm_struct *mm)
 {
 	struct zfb_mm_cloak *cur;
 
 	hash_for_each_possible_rcu(zfb_cloak_ht, cur, hnode, (unsigned long)mm) {
-		if (cur->mm == mm && READ_ONCE(cur->active)) {
-			smp_rmb();
+		if (cur->mm == mm && cur->active)
 			return cur;
-		}
 	}
 	return NULL;
+}
+
+static inline bool zfb_cloak_has_armed_mm_rcu(struct mm_struct *mm)
+{
+	struct zfb_mm_cloak *cur;
+	bool armed = false;
+
+	rcu_read_lock();
+	hash_for_each_possible_rcu(zfb_cloak_ht, cur, hnode, (unsigned long)mm) {
+		if (cur->mm == mm && cur->token != 0) {
+			armed = true;
+			break;
+		}
+	}
+	rcu_read_unlock();
+	return armed;
 }
 
 bool __zfb_mm_is_cloaked(struct mm_struct *mm)
@@ -270,34 +307,9 @@ bool __zfb_vma_is_cloaked(struct mm_struct *mm, struct vm_area_struct *vma)
 		return false;
 	rcu_read_lock();
 	rec = zfb_cloak_find_rcu(mm);
-	if (unlikely(rec)) {
-		__u32 cnt = READ_ONCE(rec->range_count);
-
-		smp_rmb();
-		if (cnt > 0)
-			hit = zfb_cloak_ranges_hit(rec->ranges, cnt,
-						   vma->vm_start, vma->vm_end);
-	}
-	rcu_read_unlock();
-	return hit;
-}
-
-bool __zfb_addr_is_cloaked(struct mm_struct *mm, unsigned long start, unsigned long end)
-{
-	struct zfb_mm_cloak *rec;
-	bool hit = false;
-
-	if (!mm || end <= start)
-		return false;
-	rcu_read_lock();
-	rec = zfb_cloak_find_rcu(mm);
-	if (unlikely(rec)) {
-		__u32 cnt = READ_ONCE(rec->range_count);
-
-		smp_rmb();
-		if (cnt > 0)
-			hit = zfb_cloak_ranges_hit(rec->ranges, cnt, start, end);
-	}
+	if (unlikely(rec) && rec->range_count > 0)
+		hit = zfb_cloak_ranges_hit(rec->ranges, rec->range_count,
+					   vma->vm_start, vma->vm_end);
 	rcu_read_unlock();
 	return hit;
 }
@@ -318,10 +330,7 @@ void __zfb_cloak_mask_pagemap(struct mm_struct *mm, unsigned long start_vaddr,
 	rcu_read_lock();
 	rec = zfb_cloak_find_rcu(mm);
 	if (unlikely(rec)) {
-		__u32 cnt = READ_ONCE(rec->range_count);
-
-		smp_rmb();
-		for (i = 0; i < cnt; i++) {
+		for (i = 0; i < rec->range_count; i++) {
 			unsigned long r_start = (unsigned long)rec->ranges[i].start;
 			unsigned long r_end = (unsigned long)rec->ranges[i].end;
 			unsigned long ov_start, ov_end, first_idx, last_idx;
@@ -344,70 +353,55 @@ void __zfb_cloak_mask_pagemap(struct mm_struct *mm, unsigned long start_vaddr,
 
 bool __zfb_vma_is_coalesced_tail(struct mm_struct *mm, struct vm_area_struct *vma)
 {
-	struct zfb_cloak_range ranges[ZFB_CLOAK_MAX_RANGES];
 	struct zfb_mm_cloak *rec;
 	struct vm_area_struct *prev = NULL;
-	__u32 cflags = 0, cnt = 0;
+	bool is_tail = false;
 
 	if (!mm || !zfb_vma_is_file_rx(vma))
 		return false;
 	rcu_read_lock();
 	rec = zfb_cloak_find_rcu(mm);
-	if (unlikely(rec)) {
-		cflags = READ_ONCE(rec->flags);
-		cnt = READ_ONCE(rec->range_count);
-		smp_rmb();
-		if (cnt > 0 && (cflags & ZFB_CLOAK_FLAG_COALESCE_RX))
-			memcpy(ranges, rec->ranges, cnt * sizeof(ranges[0]));
+	if (unlikely(rec) && (rec->flags & ZFB_CLOAK_FLAG_COALESCE_RX)) {
+		find_vma_prev(mm, vma->vm_start, &prev);
+		if (prev && zfb_vma_can_coalesce_pair(prev, vma) &&
+		    !(rec->range_count > 0 &&
+		      zfb_cloak_ranges_hit(rec->ranges, rec->range_count,
+					   prev->vm_start, prev->vm_end)))
+			is_tail = true;
 	}
 	rcu_read_unlock();
-	if (!(cflags & ZFB_CLOAK_FLAG_COALESCE_RX))
-		return false;
-	find_vma_prev(mm, vma->vm_start, &prev);
-	if (!prev || !zfb_vma_can_coalesce_pair(prev, vma))
-		return false;
-	if (cnt > 0 && zfb_cloak_ranges_hit(ranges, cnt, prev->vm_start, prev->vm_end))
-		return false;
-	return true;
+	return is_tail;
 }
 
 unsigned long __zfb_vma_coalesced_end(struct mm_struct *mm,
 				      struct vm_area_struct *vma,
 				      unsigned long cur_end)
 {
-	struct zfb_cloak_range ranges[ZFB_CLOAK_MAX_RANGES];
 	struct zfb_mm_cloak *rec;
 	struct vm_area_struct *cur = vma;
 	unsigned long end = cur_end;
-	__u32 cflags = 0, cnt = 0;
 
 	if (!mm || !zfb_vma_is_file_rx(vma))
 		return cur_end;
 	rcu_read_lock();
 	rec = zfb_cloak_find_rcu(mm);
-	if (unlikely(rec)) {
-		cflags = READ_ONCE(rec->flags);
-		cnt = READ_ONCE(rec->range_count);
-		smp_rmb();
-		if (cnt > 0 && (cflags & ZFB_CLOAK_FLAG_COALESCE_RX))
-			memcpy(ranges, rec->ranges, cnt * sizeof(ranges[0]));
+	if (unlikely(rec) && (rec->flags & ZFB_CLOAK_FLAG_COALESCE_RX)) {
+		for (;;) {
+			struct vm_area_struct *next = find_vma(mm, cur->vm_end);
+
+			if (!next || next->vm_start != cur->vm_end)
+				break;
+			if (!zfb_vma_can_coalesce_pair(cur, next))
+				break;
+			if (rec->range_count > 0 &&
+			    zfb_cloak_ranges_hit(rec->ranges, rec->range_count,
+						 next->vm_start, next->vm_end))
+				break;
+			cur = next;
+			end = zfb_vma_visible_end(cur);
+		}
 	}
 	rcu_read_unlock();
-	if (!(cflags & ZFB_CLOAK_FLAG_COALESCE_RX))
-		return cur_end;
-
-	for (;;) {
-		struct vm_area_struct *next = find_vma(mm, cur->vm_end);
-
-		if (!next || next->vm_start != cur->vm_end)
-			break;
-		if (!zfb_vma_can_coalesce_pair(cur, next))
-			break;
-		if (cnt > 0 && zfb_cloak_ranges_hit(ranges, cnt, next->vm_start, next->vm_end))
-			break;
-		cur = next;
-		end = cur->vm_end;
-	}
 	return end;
 }
 
@@ -424,11 +418,13 @@ struct vm_area_struct *__zfb_resolve_map_files_vma(struct mm_struct *mm,
 		if (cand && cand->vm_start == vm_start &&
 		    !__zfb_vma_is_cloaked(mm, cand) &&
 		    !__zfb_vma_is_coalesced_tail(mm, cand) &&
-		    __zfb_vma_coalesced_end(mm, cand, cand->vm_end) == vm_end)
+		    __zfb_vma_coalesced_end(mm, cand, zfb_vma_visible_end(cand)) == vm_end)
 			return cand;
 		return NULL;
 	}
-	if (__zfb_vma_is_cloaked(mm, vma) || __zfb_vma_is_coalesced_tail(mm, vma))
+	if (__zfb_vma_is_cloaked(mm, vma) ||
+	    __zfb_vma_is_coalesced_tail(mm, vma) ||
+	    __zfb_vma_coalesced_end(mm, vma, vm_end) != vm_end)
 		return NULL;
 	return vma;
 }
@@ -497,7 +493,6 @@ struct zfb_bp_child {
 	struct work_struct free_work;
 	struct zfb_session *sess;
 	struct zfb_zygote_cfg *zcfg;
-	struct task_struct *task;
 	struct perf_event *bp;
 	__u32 tgid;
 	__u32 target_uid;
@@ -886,8 +881,6 @@ static void zfb_bp_child_free_workfn(struct work_struct *w)
 {
 	struct zfb_bp_child *bc = container_of(w, struct zfb_bp_child, free_work);
 
-	if (bc->task)
-		put_task_struct(bc->task);
 	if (bc->zcfg)
 		kref_put(&bc->zcfg->ref, zfb_zcfg_release);
 	if (bc->sess)
@@ -932,7 +925,7 @@ static void zfb_cancel_tgid_records(__u32 tgid)
 			bc->cancelled = true;
 			list_del_init(&bc->node);
 			if (zfb_bp_child_count > 0)
-				zfb_bp_child_count--;
+				WRITE_ONCE(zfb_bp_child_count, zfb_bp_child_count - 1);
 			list_add_tail(&bc->dead_node, &dead_bps);
 		}
 	}
@@ -940,7 +933,7 @@ static void zfb_cancel_tgid_records(__u32 tgid)
 		if (rec->tgid == tgid) {
 			list_del_init(&rec->node);
 			if (zfb_finish_count > 0)
-				zfb_finish_count--;
+				WRITE_ONCE(zfb_finish_count, zfb_finish_count - 1);
 			list_add_tail(&rec->node, &dead_recs);
 		}
 	}
@@ -1075,7 +1068,8 @@ static bool zfb_try_in_child_bootstrap(struct zfb_session *sess,
 		goto err_close_fds;
 
 	if (zcfg->rx_size > 0) {
-		(void)caches_clean_inval_user_pou(base, base + zcfg->rx_size);
+		if (caches_clean_inval_user_pou(base, base + zcfg->rx_size) != 0)
+			goto err_close_fds;
 		if (zfb_do_mprotect(base, (size_t)zcfg->rx_size,
 				    PROT_READ | PROT_EXEC) != 0)
 			goto err_close_fds;
@@ -1085,8 +1079,6 @@ static bool zfb_try_in_child_bootstrap(struct zfb_session *sess,
 			    PROT_READ) != 0)
 		goto err_close_fds;
 
-	kref_get(&sess->ref);
-	kref_get(&zcfg->ref);
 	rec->sess = sess;
 	rec->zcfg = zcfg;
 	rec->tgid = (__u32)task_tgid_nr(current);
@@ -1097,8 +1089,14 @@ static bool zfb_try_in_child_bootstrap(struct zfb_session *sess,
 	rec->orig_lr = orig_lr;
 
 	spin_lock_irqsave(&zfb_lock, flags);
+	if (READ_ONCE(sess->closed)) {
+		spin_unlock_irqrestore(&zfb_lock, flags);
+		goto err_close_fds;
+	}
+	kref_get(&sess->ref);
+	kref_get(&zcfg->ref);
 	list_add_tail(&rec->node, &zfb_finish_recs);
-	zfb_finish_count++;
+	WRITE_ONCE(zfb_finish_count, zfb_finish_count + 1);
 	spin_unlock_irqrestore(&zfb_lock, flags);
 
 	regs = current_pt_regs();
@@ -1146,7 +1144,7 @@ static void zfb_child_hit_bp_work(struct callback_head *work)
 	if (!list_empty(&bc->node)) {
 		list_del_init(&bc->node);
 		if (zfb_bp_child_count > 0)
-			zfb_bp_child_count--;
+			WRITE_ONCE(zfb_bp_child_count, zfb_bp_child_count - 1);
 		had_list_ref = true;
 	}
 	bp = xchg(&bc->bp, NULL);
@@ -1245,7 +1243,7 @@ static void zfb_child_arm_bp_work(struct callback_head *work)
 		if (!list_empty(&bc->node)) {
 			list_del_init(&bc->node);
 			if (zfb_bp_child_count > 0)
-				zfb_bp_child_count--;
+				WRITE_ONCE(zfb_bp_child_count, zfb_bp_child_count - 1);
 			drop_list_ref = true;
 		}
 		spin_unlock_irqrestore(&zfb_lock, flags);
@@ -1271,7 +1269,7 @@ static void zfb_child_arm_bp_work(struct callback_head *work)
 		if (!list_empty(&bc->node)) {
 			list_del_init(&bc->node);
 			if (zfb_bp_child_count > 0)
-				zfb_bp_child_count--;
+				WRITE_ONCE(zfb_bp_child_count, zfb_bp_child_count - 1);
 			drop_list_ref = true;
 		}
 		spin_unlock_irqrestore(&zfb_lock, flags);
@@ -1287,7 +1285,7 @@ static void zfb_child_arm_bp_work(struct callback_head *work)
 		if (!list_empty(&bc->node)) {
 			list_del_init(&bc->node);
 			if (zfb_bp_child_count > 0)
-				zfb_bp_child_count--;
+				WRITE_ONCE(zfb_bp_child_count, zfb_bp_child_count - 1);
 			drop_list_ref = true;
 		}
 		spin_unlock_irqrestore(&zfb_lock, flags);
@@ -1370,7 +1368,7 @@ static void zfb_on_exit(void *data, struct task_struct *p)
 		   READ_ONCE(zfb_bp_child_count) == 0 &&
 		   READ_ONCE(zfb_finish_count) == 0))
 		return;
-	if (p->pid != p->tgid)
+	if (!p || !p->signal || atomic_read(&p->signal->live) != 0)
 		return;
 	if (task_active_pid_ns(p) != &init_pid_ns)
 		return;
@@ -1442,20 +1440,17 @@ static void zfb_on_fork(void *data, struct task_struct *parent,
 				kref_get(&bc->ref); /* list + arm_work */
 				kref_get(&sess->ref);
 				kref_get(&zcfg->ref);
-				get_task_struct(child);
 				bc->sess = sess;
 				bc->zcfg = zcfg;
-				bc->task = child;
 				bc->tgid = child_tgid;
 				INIT_LIST_HEAD(&bc->node);
 				INIT_LIST_HEAD(&bc->dead_node);
 				init_task_work(&bc->arm_work, zfb_child_arm_bp_work);
 				if (task_work_add(child, &bc->arm_work, TWA_RESUME) == 0) {
 					list_add_tail(&bc->node, &zfb_bp_children);
-					zfb_bp_child_count++;
+					WRITE_ONCE(zfb_bp_child_count, zfb_bp_child_count + 1);
 					break;
 				}
-				put_task_struct(child);
 				kref_put(&zcfg->ref, zfb_zcfg_release);
 				kref_put(&sess->ref, zfb_session_release);
 				kfree(bc);
@@ -1529,6 +1524,7 @@ static int zfb_ioctl_set_filter(struct zfb_session *sess, unsigned long arg)
 	struct zfb_watch_cfg ucfg;
 	struct zfb_zygote_cfg *zcfg, *old;
 	unsigned long flags;
+	int rc;
 
 	if (copy_from_user(&ucfg, (void __user *)arg, sizeof(ucfg)))
 		return -EFAULT;
@@ -1542,8 +1538,6 @@ static int zfb_ioctl_set_filter(struct zfb_session *sess, unsigned long arg)
 	zcfg->pid = ucfg.pid;
 	zcfg->flags = ucfg.flags & ~ZFB_CFG_BOOTSTRAP;
 	zcfg->specialize_addr = ucfg.specialize_addr;
-
-	int rc;
 
 	spin_lock_irqsave(&zfb_lock, flags);
 	rc = zfb_replace_zcfg_locked(sess, ucfg.pid, zcfg, &old);
@@ -1577,13 +1571,14 @@ static int zfb_ioctl_set_bootstrap(struct zfb_session *sess, unsigned long arg)
 	if (ucfg->pid == 0 || ucfg->specialize_addr == 0 ||
 	    ucfg->img_size == 0 || ucfg->img_size > ZFB_MAX_IMG_SIZE ||
 	    !PAGE_ALIGNED(ucfg->img_size) ||
-	    ucfg->copy_size > ucfg->img_size ||
+	    ucfg->copy_size == 0 || ucfg->copy_size > ucfg->img_size ||
 	    ucfg->rx_size > ucfg->img_size || !PAGE_ALIGNED(ucfg->rx_size) ||
 	    (ucfg->ro_size > 0 &&
 	     (!PAGE_ALIGNED(ucfg->ro_offset) || !PAGE_ALIGNED(ucfg->ro_size) ||
 	      ucfg->ro_offset < ucfg->rx_size || ucfg->ro_offset > ucfg->img_size ||
 	      ucfg->img_size - ucfg->ro_offset < ucfg->ro_size)) ||
 	    ucfg->entry_off >= ucfg->rx_size ||
+	    ucfg->entry_off >= ucfg->copy_size ||
 	    ucfg->zygisk_entry_off >= ucfg->img_size ||
 	    ucfg->desc_off < ucfg->rx_size ||
 	    ucfg->desc_off > ucfg->img_size ||
@@ -1920,8 +1915,10 @@ static long zfb_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		val %= 100000U;
 		if (val >= ZFB_MAX_SKIP_APPID)
 			return -EINVAL;
+		spin_lock_irqsave(&zfb_lock, flags);
 		if (sess->skip_bitmap)
-			set_bit(val, sess->skip_bitmap);
+			__set_bit(val, sess->skip_bitmap);
+		spin_unlock_irqrestore(&zfb_lock, flags);
 		return 0;
 
 	case ZFB_IOC_SKIP_UID_DEL:
@@ -1930,13 +1927,17 @@ static long zfb_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		val %= 100000U;
 		if (val >= ZFB_MAX_SKIP_APPID)
 			return -EINVAL;
+		spin_lock_irqsave(&zfb_lock, flags);
 		if (sess->skip_bitmap)
-			clear_bit(val, sess->skip_bitmap);
+			__clear_bit(val, sess->skip_bitmap);
+		spin_unlock_irqrestore(&zfb_lock, flags);
 		return 0;
 
 	case ZFB_IOC_SKIP_UID_CLEAR:
+		spin_lock_irqsave(&zfb_lock, flags);
 		if (sess->skip_bitmap)
 			bitmap_zero(sess->skip_bitmap, ZFB_MAX_SKIP_APPID);
+		spin_unlock_irqrestore(&zfb_lock, flags);
 		return 0;
 
 	case ZFB_IOC_SET_BOOTSTRAP:
@@ -1989,7 +1990,7 @@ static int zfb_release(struct inode *inode, struct file *file)
 			bc->cancelled = true;
 			list_del_init(&bc->node);
 			if (zfb_bp_child_count > 0)
-				zfb_bp_child_count--;
+				WRITE_ONCE(zfb_bp_child_count, zfb_bp_child_count - 1);
 			list_add_tail(&bc->dead_node, &dead_bps);
 		}
 	}
@@ -2003,7 +2004,7 @@ static int zfb_release(struct inode *inode, struct file *file)
 		if (frec->sess == sess) {
 			list_del_init(&frec->node);
 			if (zfb_finish_count > 0)
-				zfb_finish_count--;
+				WRITE_ONCE(zfb_finish_count, zfb_finish_count - 1);
 			list_add_tail(&frec->node, &dead_finishes);
 		}
 	}
@@ -2093,49 +2094,19 @@ static int zfb_cloak_ensure_hooks(void)
 
 /*
  * Append a kernel-verified range (e.g. ZFB_FINISH_KEEP_MAP loader image) to
- * current->mm's procfs cloak record, creating a sealed record if none exists.
+ * current->mm's procfs cloak record via copy-on-write RCU replacement so
+ * concurrent readers never observe partial mutations or an active_count dip.
  */
 static void zfb_cloak_append_current_range(unsigned long start, unsigned long end)
 {
 	struct zfb_mm_cloak *cur, *fresh = NULL;
+	LIST_HEAD(to_free);
 	unsigned long flags;
 	bool found = false;
 	__u32 i;
 
 	if (!current->mm || end <= start)
 		return;
-
-	spin_lock_irqsave(&zfb_cloak_lock, flags);
-	list_for_each_entry(cur, &zfb_cloak_list, lnode) {
-		if (cur->mm == current->mm) {
-			bool dup = false;
-
-			for (i = 0; i < cur->range_count; i++) {
-				if (cur->ranges[i].start == start && cur->ranges[i].end == end) {
-					dup = true;
-					break;
-				}
-			}
-			if (!dup && cur->range_count < ZFB_CLOAK_MAX_RANGES) {
-				__u32 idx = cur->range_count;
-
-				cur->ranges[idx].start = start;
-				cur->ranges[idx].end = end;
-				smp_wmb();
-				WRITE_ONCE(cur->range_count, idx + 1);
-				if (!cur->active) {
-					WRITE_ONCE(cur->active, true);
-					atomic_inc(&zfb_cloak_active_count);
-				}
-			}
-			found = true;
-			break;
-		}
-	}
-	spin_unlock_irqrestore(&zfb_cloak_lock, flags);
-	if (found)
-		return;
-
 	if (zfb_cloak_ensure_hooks() != 0)
 		return;
 
@@ -2150,11 +2121,6 @@ static void zfb_cloak_append_current_range(unsigned long start, unsigned long en
 	fresh->mm = current->mm;
 	mmgrab(fresh->mm);
 	fresh->tgid = (__u32)task_tgid_nr(current);
-	fresh->ranges[0].start = start;
-	fresh->ranges[0].end = end;
-	fresh->range_count = 1;
-	fresh->flags = 0;
-	fresh->token = 0;
 	fresh->active = true;
 
 	spin_lock_irqsave(&zfb_cloak_lock, flags);
@@ -2169,31 +2135,37 @@ static void zfb_cloak_append_current_range(unsigned long start, unsigned long en
 				}
 			}
 			if (!dup && cur->range_count < ZFB_CLOAK_MAX_RANGES) {
-				__u32 idx = cur->range_count;
-
-				cur->ranges[idx].start = start;
-				cur->ranges[idx].end = end;
-				smp_wmb();
-				WRITE_ONCE(cur->range_count, idx + 1);
-				if (!cur->active) {
-					WRITE_ONCE(cur->active, true);
-					atomic_inc(&zfb_cloak_active_count);
-				}
+				if (cur->range_count > 0)
+					memcpy(fresh->ranges, cur->ranges,
+					       cur->range_count * sizeof(fresh->ranges[0]));
+				fresh->ranges[cur->range_count].start = start;
+				fresh->ranges[cur->range_count].end = end;
+				fresh->range_count = cur->range_count + 1;
+				fresh->flags = cur->flags;
+				fresh->token = cur->token;
+				zfb_cloak_replace_locked(cur, fresh, &to_free);
+				fresh = NULL;
 			}
 			found = true;
 			break;
 		}
 	}
 	if (!found && zfb_cloak_total_count < ZFB_MAX_CLOAK_RECS) {
+		fresh->ranges[0].start = start;
+		fresh->ranges[0].end = end;
+		fresh->range_count = 1;
+		fresh->flags = 0;
+		fresh->token = 0;
 		hash_add_rcu(zfb_cloak_ht, &fresh->hnode, (unsigned long)fresh->mm);
 		hash_add_rcu(zfb_cloak_tgid_ht, &fresh->tgid_hnode, fresh->tgid);
 		list_add_tail(&fresh->lnode, &zfb_cloak_list);
-		zfb_cloak_total_count++;
+		WRITE_ONCE(zfb_cloak_total_count, zfb_cloak_total_count + 1);
 		atomic_inc(&zfb_cloak_active_count);
 		fresh = NULL;
 	}
 	spin_unlock_irqrestore(&zfb_cloak_lock, flags);
 
+	zfb_cloak_retire_list(&to_free);
 	if (fresh) {
 		mmdrop(fresh->mm);
 		kfree(fresh);
@@ -2226,7 +2198,7 @@ static long zfb_handle_self_finish(u64 token, unsigned long mode,
 		if (cur->tgid == tgid && cur->token == token) {
 			list_del_init(&cur->node);
 			if (zfb_finish_count > 0)
-				zfb_finish_count--;
+				WRITE_ONCE(zfb_finish_count, zfb_finish_count - 1);
 			rec = cur;
 			break;
 		}
@@ -2241,9 +2213,12 @@ static long zfb_handle_self_finish(u64 token, unsigned long mode,
 		__u32 appid = uid % 100000U;
 
 		if (uid >= 10000U && appid < ZFB_MAX_SKIP_APPID &&
-		    !zfb_is_protected_appid(rec->zcfg, appid) &&
-		    rec->sess->skip_bitmap)
-			set_bit(appid, rec->sess->skip_bitmap);
+		    !zfb_is_protected_appid(rec->zcfg, appid)) {
+			spin_lock_irqsave(&zfb_lock, flags);
+			if (rec->sess->skip_bitmap)
+				__set_bit(appid, rec->sess->skip_bitmap);
+			spin_unlock_irqrestore(&zfb_lock, flags);
+		}
 	}
 
 	if (mode != ZFB_FINISH_KEEP_MAP) {
@@ -2295,6 +2270,7 @@ static long zfb_handle_map_cloak(unsigned long op, unsigned long arg3,
 		struct zfb_mm_cloak *rec, *cur;
 		LIST_HEAD(to_free);
 		u64 tok;
+		bool replaced = false;
 		int rc = 0;
 
 		if (!uid_eq(current_euid(), GLOBAL_ROOT_UID) ||
@@ -2342,23 +2318,25 @@ static long zfb_handle_map_cloak(unsigned long op, unsigned long arg3,
 					rec->flags = cur->flags;
 					rec->active = cur->active;
 				}
-				zfb_cloak_unlink_locked(cur, &to_free);
+				zfb_cloak_replace_locked(cur, rec, &to_free);
+				replaced = true;
 				break;
 			}
 		}
-		if (zfb_cloak_total_count < ZFB_MAX_CLOAK_RECS) {
-			hash_add_rcu(zfb_cloak_ht, &rec->hnode, (unsigned long)rec->mm);
-			hash_add_rcu(zfb_cloak_tgid_ht, &rec->tgid_hnode, rec->tgid);
-			list_add_tail(&rec->lnode, &zfb_cloak_list);
-			zfb_cloak_total_count++;
-			if (rec->active)
-				atomic_inc(&zfb_cloak_active_count);
-		} else {
-			spin_unlock_irqrestore(&zfb_cloak_lock, flags);
-			zfb_cloak_retire_list(&to_free);
-			mmdrop(rec->mm);
-			kfree(rec);
-			return -ENOSPC;
+		if (!replaced) {
+			if (zfb_cloak_total_count < ZFB_MAX_CLOAK_RECS) {
+				hash_add_rcu(zfb_cloak_ht, &rec->hnode, (unsigned long)rec->mm);
+				hash_add_rcu(zfb_cloak_tgid_ht, &rec->tgid_hnode, rec->tgid);
+				list_add_tail(&rec->lnode, &zfb_cloak_list);
+				WRITE_ONCE(zfb_cloak_total_count, zfb_cloak_total_count + 1);
+				if (rec->active)
+					atomic_inc(&zfb_cloak_active_count);
+			} else {
+				spin_unlock_irqrestore(&zfb_cloak_lock, flags);
+				mmdrop(rec->mm);
+				kfree(rec);
+				return -ENOSPC;
+			}
 		}
 		spin_unlock_irqrestore(&zfb_cloak_lock, flags);
 
@@ -2368,50 +2346,80 @@ static long zfb_handle_map_cloak(unsigned long op, unsigned long arg3,
 
 	if (op == ZFB_CLOAK_OP_COMMIT) {
 		struct zfb_cloak_commit req;
-		struct zfb_mm_cloak *cur;
+		struct zfb_mm_cloak *cur, *fresh;
+		LIST_HEAD(to_free);
 		bool matched = false;
 		__u32 i, out_cnt = 0;
 
-		if (!arg3 || READ_ONCE(zfb_cloak_total_count) == 0)
+		/* Reject unprivileged / unarmed callers BEFORE copy_from_user so no -EFAULT oracle leaks. */
+		if (!arg3 || READ_ONCE(zfb_cloak_total_count) == 0 ||
+		    !zfb_cloak_has_armed_mm_rcu(current->mm))
 			return -ENOSYS;
 		if (copy_from_user(&req, (const void __user *)arg3, sizeof(req)))
 			return -EFAULT;
 		if (req.token == 0 || req.range_count > ZFB_CLOAK_MAX_RANGES)
 			return -EINVAL;
 
+		fresh = kzalloc(sizeof(*fresh), GFP_KERNEL);
+		if (!fresh)
+			return -ENOMEM;
+		INIT_HLIST_NODE(&fresh->hnode);
+		INIT_HLIST_NODE(&fresh->tgid_hnode);
+		INIT_LIST_HEAD(&fresh->lnode);
+		INIT_LIST_HEAD(&fresh->dead_node);
+		INIT_WORK(&fresh->free_work, zfb_cloak_free_work);
+		fresh->mm = current->mm;
+		mmgrab(fresh->mm);
+		fresh->tgid = (__u32)task_tgid_nr(current);
+
 		spin_lock_irqsave(&zfb_cloak_lock, flags);
 		list_for_each_entry(cur, &zfb_cloak_list, lnode) {
 			if (cur->mm == current->mm && cur->token != 0 && cur->token == req.token) {
 				out_cnt = cur->range_count;
+				if (out_cnt > 0 && out_cnt <= ZFB_CLOAK_MAX_RANGES)
+					memcpy(fresh->ranges, cur->ranges,
+					       out_cnt * sizeof(fresh->ranges[0]));
+				else
+					out_cnt = 0;
 				for (i = 0; i < req.range_count && out_cnt < ZFB_CLOAK_MAX_RANGES; i++) {
+					unsigned long s = (unsigned long)req.ranges[i].start;
+					unsigned long e = (unsigned long)req.ranges[i].end;
 					__u32 j;
 					bool dup = false;
 
-					if (req.ranges[i].end <= req.ranges[i].start)
+					if (e <= s || !PAGE_ALIGNED(s) || !PAGE_ALIGNED(e) ||
+					    e > TASK_SIZE)
 						continue;
 					for (j = 0; j < out_cnt; j++) {
-						if (cur->ranges[j].start == req.ranges[i].start &&
-						    cur->ranges[j].end == req.ranges[i].end) {
+						if (fresh->ranges[j].start == s &&
+						    fresh->ranges[j].end == e) {
 							dup = true;
 							break;
 						}
 					}
-					if (!dup)
-						cur->ranges[out_cnt++] = req.ranges[i];
+					if (!dup) {
+						fresh->ranges[out_cnt].start = s;
+						fresh->ranges[out_cnt].end = e;
+						out_cnt++;
+					}
 				}
-				cur->flags |= (req.flags & ZFB_CLOAK_FLAG_COALESCE_RX);
-				cur->token = 0;
-				smp_wmb();
-				WRITE_ONCE(cur->range_count, out_cnt);
-				if (!cur->active && (out_cnt > 0 || cur->flags != 0)) {
-					WRITE_ONCE(cur->active, true);
-					atomic_inc(&zfb_cloak_active_count);
-				}
+				fresh->range_count = out_cnt;
+				fresh->flags = cur->flags | (req.flags & ZFB_CLOAK_FLAG_COALESCE_RX);
+				fresh->token = 0;
+				fresh->active = cur->active || (out_cnt > 0) || (fresh->flags != 0);
+				zfb_cloak_replace_locked(cur, fresh, &to_free);
+				fresh = NULL;
 				matched = true;
 				break;
 			}
 		}
 		spin_unlock_irqrestore(&zfb_cloak_lock, flags);
+
+		zfb_cloak_retire_list(&to_free);
+		if (fresh) {
+			mmdrop(fresh->mm);
+			kfree(fresh);
+		}
 		return matched ? 0 : -ENOSYS;
 	}
 
@@ -2422,6 +2430,7 @@ long zfb_try_prctl(int option, unsigned long arg2, unsigned long arg3,
 		   unsigned long arg4, unsigned long arg5)
 {
 	struct zfb_session *sess;
+	struct file *file;
 	unsigned long flags;
 	int fd;
 	int rc;
@@ -2477,27 +2486,35 @@ long zfb_try_prctl(int option, unsigned long arg2, unsigned long arg3,
 		}
 	}
 
-	fd = anon_inode_getfd("[eventfd]", &zfb_fops, sess,
-			      O_CLOEXEC | O_NONBLOCK);
+	fd = get_unused_fd_flags(O_CLOEXEC | O_NONBLOCK);
 	if (fd < 0) {
 		rc = fd;
-		if (zfb_active_sessions == 0) {
-			unregister_trace_sched_process_fork(zfb_on_fork, NULL);
-			unregister_trace_sched_process_exit(zfb_on_exit, NULL);
-			unregister_trace_sched_process_exec(zfb_on_exec, NULL);
-			tracepoint_synchronize_unregister();
-		}
-		goto err_unlock;
+		goto err_unreg;
+	}
+	file = anon_inode_getfile("[eventfd]", &zfb_fops, sess,
+				  O_CLOEXEC | O_NONBLOCK);
+	if (IS_ERR(file)) {
+		put_unused_fd(fd);
+		rc = PTR_ERR(file);
+		goto err_unreg;
 	}
 
 	spin_lock_irqsave(&zfb_lock, flags);
 	list_add_tail(&sess->node, &zfb_sessions);
 	spin_unlock_irqrestore(&zfb_lock, flags);
 	zfb_active_sessions++;
+	fd_install(fd, file);
 	mutex_unlock(&zfb_reg_mutex);
 
 	return fd;
 
+err_unreg:
+	if (zfb_active_sessions == 0) {
+		unregister_trace_sched_process_fork(zfb_on_fork, NULL);
+		unregister_trace_sched_process_exit(zfb_on_exit, NULL);
+		unregister_trace_sched_process_exec(zfb_on_exec, NULL);
+		tracepoint_synchronize_unregister();
+	}
 err_unlock:
 	mutex_unlock(&zfb_reg_mutex);
 	bitmap_free(sess->active_bitmap);
