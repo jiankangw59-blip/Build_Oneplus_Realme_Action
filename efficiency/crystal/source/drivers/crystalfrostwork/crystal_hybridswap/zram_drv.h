@@ -18,6 +18,7 @@
 #include <linux/completion.h>
 #include <linux/hashtable.h>
 #include <linux/mutex.h>
+#include <linux/rcupdate.h>
 #include <linux/refcount.h>
 #include <linux/rwsem.h>
 #include <linux/spinlock.h>
@@ -79,6 +80,7 @@ enum zram_pageflags {
 	ZRAM_IDLE,	/* not accessed page since last idle marking */
 	ZRAM_INCOMPRESSIBLE, /* none of the algorithms could compress it */
 	ZRAM_PREFETCHED, /* page was brought back by ZMS prefetch */
+	ZRAM_SDDC, /* slot has resident SDDC metadata in sddc->slot_states */
 
 	ZRAM_COMP_PRIORITY_BIT1, /* First bit of comp priority index */
 	ZRAM_COMP_PRIORITY_BIT2, /* Second bit of comp priority index */
@@ -88,7 +90,7 @@ enum zram_pageflags {
 
 /*-- Data structures */
 
-/* Allocated for each disk page */
+/* Allocated for each disk page (32 bytes = 2 entries per 64B cache line) */
 struct zram_table_entry {
 	union {
 		unsigned long handle;
@@ -97,10 +99,10 @@ struct zram_table_entry {
 	unsigned long flags;
 	u64 memcg_id;
 #ifdef CONFIG_CRYSTAL_HYBRIDSWAP_ZRAM_TRACK_ENTRY_ACTIME
-	ktime_t ac_time;
+	u32 ac_time_sec;
 #endif
 #ifdef CONFIG_CRYSTAL_HYBRIDSWAP_ZRAM_WRITEBACK
-	unsigned long prefetch_jiffies;
+	u32 prefetch_jiffies;
 #endif
 };
 
@@ -210,6 +212,7 @@ struct zram_stats {
 
 struct zram_memcg_stats_entry {
 	struct hlist_node node;
+	struct rcu_head rcu;
 	u64 cgroup_id;
 	u32 writeback_scan_cursor;
 	atomic64_t resident_pages;
@@ -290,6 +293,8 @@ struct zram {
  */
 struct zram_memcg_stats_entry *zram_memcg_stats_find_locked(struct zram *zram,
 							    u64 cgroup_id);
+struct zram_memcg_stats_entry *zram_memcg_stats_find_rcu(struct zram *zram,
+							 u64 cgroup_id);
 void zram_memcg_stats_update(atomic64_t *counter, u64 value, bool add);
 void zram_memcg_stats_add_current(struct zram *zram, u32 index);
 void zram_memcg_stats_sub_current(struct zram *zram, u32 index);

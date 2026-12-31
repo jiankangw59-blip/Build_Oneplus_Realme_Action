@@ -1,35 +1,9 @@
+diff --git a/kernel/sched/hmbird/hmbird.c b/kernel/sched/hmbird/hmbird.c
+index 86f9fd0..5d90e59 100644
 --- a/kernel/sched/hmbird/hmbird.c
 +++ b/kernel/sched/hmbird/hmbird.c
-@@ -2920,14 +2920,15 @@
- 		return cpu;
- 	}
- 
--	/* if the previous CPU is idle, dispatch directly to it */
--	if (test_and_clear_cpu_idle(prev_cpu) || is_valid_cpu(prev_cpu)) {
-+	/* if the previous CPU is idle and still usable, dispatch directly to it */
-+	if (is_valid_cpu(prev_cpu) && !prev_cpu_misfit(prev_cpu) &&
-+	    test_and_clear_cpu_idle(prev_cpu)) {
- 		slim_stats_record(SELECT_CPU, 0, 0, 0);
- 		return prev_cpu;
- 	}
- 
- 	cpu = hmbird_pick_idle_cpu(cpu_possible_mask);
--	if (is_valid_cpu(prev_cpu)) {
-+	if (is_valid_cpu(cpu)) {
- 		slim_stats_record(SELECT_CPU, 0, 0, 0);
- 		return cpu;
- 	}
-@@ -3523,7 +3524,7 @@
- 	if (!heartbeat_enable)
- 		goto refill;
- 
--	pr_info("<hmbird_sched>: enter timer.\n");
-+	pr_debug("<hmbird_sched>: enter timer.\n");
- 	if (heartbeat) {
- 		heartbeat = 0;
- 		WRITE_ONCE(next_hb, jiffies + HEARTBEAT_TIMEOUT);
-@@ -3585,17 +3586,89 @@
- 	cpu_hotplug_enable();
+@@ -881,6 +881,15 @@ static bool cluster_need_rescue(struct cpumask *mask, int hres)
+ 	return get_cpus_max_util(mask) > hres;
  }
  
 +enum hmbird_owner_type {
@@ -39,7 +13,58 @@
 +};
 +
 +static atomic_t hmbird_owner = ATOMIC_INIT(HMBIRD_OWNER_NONE);
++static DEFINE_MUTEX(hmbird_owner_mutex);
 +
+ void partial_dynamic_ctrl(void)
+ {
+ 	u64 lmax = 0, bmax = 0;
+@@ -888,6 +897,13 @@ void partial_dynamic_ctrl(void)
+ 	static bool last_l_over, last_b_over;
+ 	static unsigned long last_check;
+ 
++	/* Keep PARTIAL core (CPU 6) rescued while frame_policy owns HMBIRD. */
++	if (atomic_read(&hmbird_owner) == HMBIRD_OWNER_FP) {
++		if (!is_partial_enabled() || !is_big_need_rescue())
++			set_partial_rescue(true, false, true);
++		return;
++	}
++
+ 	/* Check partial every jiffies. need lock? */
+ 	if (time_before_eq(jiffies, READ_ONCE(last_check)))
+ 		return;
+@@ -2920,14 +2936,15 @@ static s32 hmbird_select_cpu_dfl(struct task_struct *p, s32 prev_cpu, u64 wake_f
+ 		return cpu;
+ 	}
+ 
+-	/* if the previous CPU is idle, dispatch directly to it */
+-	if (test_and_clear_cpu_idle(prev_cpu) || is_valid_cpu(prev_cpu)) {
++	/* if the previous CPU is idle and still usable, dispatch directly to it */
++	if (is_valid_cpu(prev_cpu) && cpumask_test_cpu(prev_cpu, p->cpus_ptr) &&
++	    !prev_cpu_misfit(prev_cpu) && test_and_clear_cpu_idle(prev_cpu)) {
+ 		slim_stats_record(SELECT_CPU, 0, 0, 0);
+ 		return prev_cpu;
+ 	}
+ 
+-	cpu = hmbird_pick_idle_cpu(cpu_possible_mask);
+-	if (is_valid_cpu(prev_cpu)) {
++	cpu = hmbird_pick_idle_cpu(p->cpus_ptr);
++	if (is_valid_cpu(cpu)) {
+ 		slim_stats_record(SELECT_CPU, 0, 0, 0);
+ 		return cpu;
+ 	}
+@@ -3523,7 +3540,7 @@ void hb_timer_handler(struct timer_list *timer)
+ 	if (!heartbeat_enable)
+ 		goto refill;
+ 
+-	pr_info("<hmbird_sched>: enter timer.\n");
++	pr_debug("<hmbird_sched>: enter timer.\n");
+ 	if (heartbeat) {
+ 		heartbeat = 0;
+ 		WRITE_ONCE(next_hb, jiffies + HEARTBEAT_TIMEOUT);
+@@ -3585,17 +3602,81 @@ static void reenable_cpuhp(void)
+ 	cpu_hotplug_enable();
+ }
+ 
 +#define HMBIRD_MAX_STATE_CBS 4
 +static DEFINE_SPINLOCK(hmbird_state_cb_lock);
 +static void (*hmbird_state_cbs[HMBIRD_MAX_STATE_CBS])(bool active);
@@ -119,7 +144,7 @@
  }
  
  /**
-@@ -3744,7 +3817,7 @@
+@@ -3744,7 +3825,7 @@ static void hmbird_err_exit_workfn(struct work_struct *work)
  		policy = cpufreq_cpu_get(cpu);
  		if (!policy)
  			continue;
@@ -128,12 +153,10 @@
  			goto put;
  		down_write(&policy->rwsem);
  		WARN_ON(store_scaling_governor(policy,
-@@ -4053,6 +4126,158 @@
- 		return bpf_hmbird_reg(NULL);
- 	else
+@@ -4055,6 +4136,181 @@ int hmbird_ctrl(bool enable)
  		return bpf_hmbird_unreg(NULL);
-+}
-+
+ }
+ 
 +extern void sched_ravg_window_change(int frame_per_sec);
 +
 +static void hmbird_fp_reset_yield(void)
@@ -141,7 +164,8 @@
 +	int cpu;
 +	unsigned long flags;
 +
-+	yield_opt_params.enable = 0;
++	WRITE_ONCE(yield_opt_params.enable, 0);
++	smp_wmb();
 +	for_each_possible_cpu(cpu) {
 +		struct sched_yield_state *ys = &per_cpu(ystate, cpu);
 +
@@ -161,83 +185,100 @@
 +{
 +	int ret;
 +
++	mutex_lock(&hmbird_owner_mutex);
 +	if (enable) {
-+		int prev = atomic_xchg(&hmbird_owner, HMBIRD_OWNER_OEM);
++		int prev = atomic_read(&hmbird_owner);
 +
 +		if (prev == HMBIRD_OWNER_FP && hmbird_enabled()) {
 +			/* Seamlessly promote FP-owned HMBIRD to OEM ownership. */
++			hmbird_fp_reset_yield();
 +			WRITE_ONCE(highres_tick_ctrl, 0);
++			sched_ravg_window_frame_per_sec = 125;
++			sched_ravg_window_change(125);
++			atomic_set(&hmbird_owner, HMBIRD_OWNER_OEM);
 +			WRITE_ONCE(next_hb, jiffies + HEARTBEAT_TIMEOUT);
 +			hb_timer_start();
++			mutex_unlock(&hmbird_owner_mutex);
 +			hmbird_notify_state_cbs(true);
 +			return 0;
 +		}
++		atomic_set(&hmbird_owner, HMBIRD_OWNER_OEM);
 +		ret = hmbird_ctrl(true);
 +		if (ret && !hmbird_enabled())
 +			atomic_cmpxchg(&hmbird_owner, HMBIRD_OWNER_OEM, HMBIRD_OWNER_NONE);
++		mutex_unlock(&hmbird_owner_mutex);
 +		return ret;
 +	}
 +
 +	atomic_set(&hmbird_owner, HMBIRD_OWNER_NONE);
-+	return hmbird_ctrl(false);
++	ret = hmbird_ctrl(false);
++	mutex_unlock(&hmbird_owner_mutex);
++	return ret;
 +}
 +
 +int hmbird_fp_acquire(void)
 +{
 +	int ret;
 +
-+	if (atomic_read(&hmbird_owner) == HMBIRD_OWNER_OEM)
++	mutex_lock(&hmbird_owner_mutex);
++	if (atomic_read(&hmbird_owner) == HMBIRD_OWNER_OEM) {
++		mutex_unlock(&hmbird_owner_mutex);
 +		return -EBUSY;
-+	if (atomic_read(&hmbird_owner) == HMBIRD_OWNER_FP && hmbird_enabled())
++	}
++	if (atomic_read(&hmbird_owner) == HMBIRD_OWNER_FP && hmbird_enabled()) {
++		mutex_unlock(&hmbird_owner_mutex);
 +		return 0;
-+	if (atomic_cmpxchg(&hmbird_owner, HMBIRD_OWNER_NONE, HMBIRD_OWNER_FP) !=
-+	    HMBIRD_OWNER_NONE)
-+		return -EBUSY;
-+
++	}
++	atomic_set(&hmbird_owner, HMBIRD_OWNER_FP);
 +	WRITE_ONCE(sw_type, HMBIRD_SWITCH_PROC);
 +	ret = hmbird_ctrl(true);
 +	if (ret) {
 +		atomic_cmpxchg(&hmbird_owner, HMBIRD_OWNER_FP, HMBIRD_OWNER_NONE);
++		mutex_unlock(&hmbird_owner_mutex);
 +		return ret;
 +	}
 +	if (atomic_read(&hmbird_owner) == HMBIRD_OWNER_FP) {
-+		WRITE_ONCE(partial_enable, 1);
++		set_partial_rescue(true, false, true);
 +		slim_walt_enable(1);
 +		WRITE_ONCE(slim_walt_ctrl, 1);
 +	}
++	mutex_unlock(&hmbird_owner_mutex);
 +	return 0;
 +}
 +
 +void hmbird_fp_release(void)
 +{
-+	if (atomic_read(&hmbird_owner) != HMBIRD_OWNER_FP)
++	mutex_lock(&hmbird_owner_mutex);
++	if (atomic_read(&hmbird_owner) != HMBIRD_OWNER_FP) {
++		mutex_unlock(&hmbird_owner_mutex);
 +		return;
++	}
++	atomic_set(&hmbird_owner, HMBIRD_OWNER_NONE);
 +	hmbird_fp_reset_yield();
 +	WRITE_ONCE(highres_tick_ctrl, 0);
-+	WRITE_ONCE(partial_enable, 0);
++	set_partial_rescue(false, false, false);
 +	slim_walt_enable(0);
 +	WRITE_ONCE(slim_walt_ctrl, 0);
 +	sched_ravg_window_frame_per_sec = 125;
 +	sched_ravg_window_change(125);
-+	if (atomic_cmpxchg(&hmbird_owner, HMBIRD_OWNER_FP, HMBIRD_OWNER_NONE) !=
-+	    HMBIRD_OWNER_FP)
-+		return;
 +	WRITE_ONCE(sw_type, HMBIRD_SWITCH_PROC);
 +	hmbird_ctrl(false);
++	mutex_unlock(&hmbird_owner_mutex);
 +}
 +
 +void hmbird_fp_update_fps(unsigned int fps)
 +{
-+	int cpu;
-+	unsigned long flags;
-+
-+	if (atomic_read(&hmbird_owner) != HMBIRD_OWNER_FP || !hmbird_enabled())
++	mutex_lock(&hmbird_owner_mutex);
++	if (atomic_read(&hmbird_owner) != HMBIRD_OWNER_FP || !hmbird_enabled()) {
++		mutex_unlock(&hmbird_owner_mutex);
 +		return;
++	}
++	hmbird_fp_reset_yield();
 +	if (fps < 30 || fps > 240) {
-+		hmbird_fp_reset_yield();
 +		WRITE_ONCE(highres_tick_ctrl, 0);
 +		sched_ravg_window_frame_per_sec = 125;
 +		sched_ravg_window_change(125);
++		mutex_unlock(&hmbird_owner_mutex);
 +		return;
 +	}
 +	WRITE_ONCE(highres_tick_ctrl, fps >= 90 ? 1 : 0);
@@ -246,50 +287,128 @@
 +	yield_opt_params.frame_time_ns = NSEC_PER_SEC / fps;
 +	yield_opt_params.frame_per_sec = fps;
 +	yield_opt_params.yield_headroom = 10;
-+	yield_opt_params.enable = 1;
-+	for_each_possible_cpu(cpu) {
-+		struct sched_yield_state *ys = &per_cpu(ystate, cpu);
-+
-+		raw_spin_lock_irqsave(&ys->lock, flags);
-+		ys->last_yield_time = 0;
-+		ys->last_update_time = 0;
-+		ys->sleep_end = 0;
-+		ys->yield_cnt = 0;
-+		ys->yield_cnt_after_sleep = 0;
-+		ys->sleep = MIN_YIELD_SLEEP;
-+		ys->sleep_times = 0;
-+		raw_spin_unlock_irqrestore(&ys->lock, flags);
-+	}
++	smp_wmb();
++	WRITE_ONCE(yield_opt_params.enable, 1);
++	mutex_unlock(&hmbird_owner_mutex);
 +}
 +
-+void hmbird_fp_tag_task(struct task_struct *p, bool critical)
++static void hmbird_fp_apply_tag(struct task_struct *p, bool critical, bool pipeline)
 +{
++	struct rq *rq;
++	struct rq_flags rf;
++
 +	if (!p)
 +		return;
++	rq = task_rq_lock(p, &rf);
 +	if (critical) {
 +		if (atomic_read(&hmbird_owner) == HMBIRD_OWNER_FP) {
 +			if (!hmbird_get_dsq_id(p))
 +				hmbird_set_dsq_id(p, SCHED_PROP_DEADLINE_LEVEL1);
-+			if (!(get_top_task_prop(p) & PIPELINE_TASK_TOP_BIT))
++			if (pipeline && !(get_top_task_prop(p) & PIPELINE_TASK_TOP_BIT))
 +				set_top_task_prop(p, PIPELINE_TASK_TOP_BIT, 0);
 +		}
-+	} else {
-+		if (hmbird_get_dsq_id(p) == SCHED_PROP_DEADLINE_LEVEL1)
-+			hmbird_set_dsq_id(p, 0);
-+		if (get_top_task_prop(p) & PIPELINE_TASK_TOP_BIT)
++	} else if (atomic_read(&hmbird_owner) != HMBIRD_OWNER_OEM) {
++		if (pipeline && (get_top_task_prop(p) & PIPELINE_TASK_TOP_BIT))
 +			set_top_task_prop(p, 0, PIPELINE_TASK_TOP_BIT);
++		if (hmbird_get_dsq_id(p) == SCHED_PROP_DEADLINE_LEVEL1 &&
++		    (pipeline || !(get_top_task_prop(p) & PIPELINE_TASK_TOP_BIT)))
++			hmbird_set_dsq_id(p, 0);
 +	}
++	task_rq_unlock(rq, &rf);
++}
++
++void hmbird_fp_tag_task(struct task_struct *p, bool critical)
++{
++	hmbird_fp_apply_tag(p, critical, false);
++}
++
++void hmbird_fp_tag_render(struct task_struct *p, bool critical)
++{
++	hmbird_fp_apply_tag(p, critical, true);
 +}
 +
 +bool hmbird_fp_is_owned(void)
 +{
 +	return atomic_read(&hmbird_owner) == HMBIRD_OWNER_FP && hmbird_enabled();
- }
- 
++}
++
  void set_cpu_isomask(int cpu, cpumask_var_t *mask)
+ {
+ 	cpumask_clear_cpu(cpu, iso_masks.ex_free);
+diff --git a/kernel/sched/hmbird/hmbird_misc.c b/kernel/sched/hmbird/hmbird_misc.c
+index 895e8a2..63af76c 100644
+--- a/kernel/sched/hmbird/hmbird_misc.c
++++ b/kernel/sched/hmbird/hmbird_misc.c
+@@ -47,13 +47,13 @@ static inline void hmbird_yield_state_update(struct sched_yield_state *ys)
+ 
+ void hmbird_skip_yield(long *skip)
+ {
+-	if (!get_hmbird_ops_enabled() || !yield_opt_params.enable)
++	if (!get_hmbird_ops_enabled() || !READ_ONCE(yield_opt_params.enable))
+ 		return;
+ 	unsigned long flags, sleep_now = 0;
+ 	struct sched_yield_state *ys;
+ 	int cpu = raw_smp_processor_id(), cont_yield, new_frame;
+-	int frame_time_ns = yield_opt_params.frame_time_ns;
+-	int yield_headroom = yield_opt_params.yield_headroom;
++	int frame_time_ns = READ_ONCE(yield_opt_params.frame_time_ns);
++	int yield_headroom = READ_ONCE(yield_opt_params.yield_headroom);
+ 	u64 wc;
+ 
+ 	if (!(*skip)) {
+@@ -65,17 +65,19 @@ void hmbird_skip_yield(long *skip)
+ 		new_frame = (wc - ys->last_update_time) > (frame_time_ns >> 1);
+ 
+ 		if (!cont_yield && new_frame) {
++			u64 base = (ys->last_yield_time && wc >= ys->last_yield_time &&
++				    wc - ys->last_yield_time <= (u64)frame_time_ns)
++				   ? ys->last_yield_time : wc;
++
+ 			hmbird_yield_state_update(ys);
+ 			ys->last_update_time = wc;
+-			ys->sleep_end = ys->last_yield_time + frame_time_ns
++			ys->sleep_end = base + frame_time_ns
+ 						- yield_headroom * YIELD_DURATION;
+ 		}
+ 
+ 		if (ys->sleep > MIN_YIELD_SLEEP || ys->yield_cnt >= DEFAULT_YIELD_SLEEP_TH) {
+-			*skip = true;
+-
+ 			sleep_now = ys->sleep_times ?
+-				max(ys->sleep >> ys->sleep_times, MIN_YIELD_SLEEP):ys->sleep;
++				max(ys->sleep >> ys->sleep_times, MIN_YIELD_SLEEP) : ys->sleep;
+ 			if (wc + sleep_now > ys->sleep_end) {
+ 				u64 delta = ys->sleep_end - wc;
+ 
+@@ -84,13 +86,19 @@ void hmbird_skip_yield(long *skip)
+ 				else
+ 					sleep_now = 0;
+ 			}
+-			raw_spin_unlock_irqrestore(&ys->lock, flags);
+ 			if (sleep_now) {
++				*skip = true;
++				raw_spin_unlock_irqrestore(&ys->lock, flags);
+ 				sleep_now = div64_u64(sleep_now, 1000);
+-				usleep_range_state(sleep_now, sleep_now, TASK_IDLE);
++				usleep_range_state(sleep_now, sleep_now + 50, TASK_IDLE);
++				raw_spin_lock_irqsave(&ys->lock, flags);
++				ys->sleep_times++;
++				ys->last_yield_time = sched_clock();
++				raw_spin_unlock_irqrestore(&ys->lock, flags);
++				return;
+ 			}
+-			ys->sleep_times++;
+-			ys->last_yield_time = sched_clock();
++			ys->last_yield_time = wc;
++			raw_spin_unlock_irqrestore(&ys->lock, flags);
+ 			return;
+ 		}
+ 		if (ys->sleep_times)
+diff --git a/kernel/sched/hmbird/hmbird_sched_proc.c b/kernel/sched/hmbird/hmbird_sched_proc.c
+index 295d454..7751253 100644
 --- a/kernel/sched/hmbird/hmbird_sched_proc.c
 +++ b/kernel/sched/hmbird/hmbird_sched_proc.c
-@@ -147,7 +147,7 @@
+@@ -147,7 +147,7 @@ static ssize_t scx_enable_proc_write(struct file *file, const char __user *buf,
  		return -EFAULT;
  
  	WRITE_ONCE(sw_type, HMBIRD_SWITCH_PROC);
@@ -298,28 +417,25 @@
  		return -EFAULT;
  
  	return count;
-@@ -185,11 +185,15 @@
+@@ -185,11 +185,15 @@ static ssize_t sched_ravg_window_frame_per_sec_proc_write(struct file *file,
  			const char __user *buf, size_t count, loff_t *ppos)
  {
  	int *pval = (int *)pde_data(file_inode(file));
--
--	if (set_proc_buf_val(file, buf, count, pval))
--		return -EFAULT;
--
--	sched_ravg_window_change(*pval);
 +	int tmp_val;
-+
+ 
+-	if (set_proc_buf_val(file, buf, count, pval))
 +	if (set_proc_buf_val(file, buf, count, &tmp_val))
-+		return -EFAULT;
+ 		return -EFAULT;
 +	if (tmp_val < 10 || tmp_val > 240)
 +		return -EINVAL;
-+
+ 
+-	sched_ravg_window_change(*pval);
 +	*pval = tmp_val;
 +	sched_ravg_window_change(tmp_val);
  
  	return count;
  }
-@@ -205,10 +209,13 @@
+@@ -205,10 +209,13 @@ static ssize_t save_gov_str(struct file *file, const char __user *buf,
  
  	for_each_possible_cpu(cpu) {
  		policy = cpufreq_cpu_get(cpu);
@@ -336,7 +452,7 @@
  	}
  	return count;
  }
-@@ -285,7 +292,8 @@
+@@ -285,7 +292,8 @@ static ssize_t yield_opt_write(struct file *file, const char __user *buf,
  	}
  
  	if ((enable_tmp != 0 && enable_tmp != 1) || (frame_per_sec_tmp != 30 && frame_per_sec_tmp
@@ -346,9 +462,73 @@
  			(yield_headroom_tmp < 1 || yield_headroom_tmp > 20)) {
  		kfree(data);
  		return -EINVAL;
+diff --git a/kernel/sched/hmbird/hmbird_shadow_tick.c b/kernel/sched/hmbird/hmbird_shadow_tick.c
+index 2744cd4..e92e382 100644
+--- a/kernel/sched/hmbird/hmbird_shadow_tick.c
++++ b/kernel/sched/hmbird/hmbird_shadow_tick.c
+@@ -66,6 +66,10 @@ static inline void high_res_clear_phase(int cpu)
+ 
+ static enum hrtimer_restart highres_next_phase(int cpu, struct hrtimer *timer)
+ {
++	if (!shadow_tick_enable() || !hmbird_enabled()) {
++		high_res_clear_phase(cpu);
++		return HRTIMER_NORESTART;
++	}
+ 	per_cpu(tick_phase, cpu) = ++per_cpu(tick_phase, cpu) % 3;
+ 	if (per_cpu(tick_phase, cpu)) {
+ 		hrtimer_forward_now(timer, ns_to_ktime(TICK_INTVAL));
+@@ -126,10 +130,16 @@ static enum hrtimer_restart scheduler_tick_no_balance(struct hrtimer *timer)
+ {
+ 	int cpu = smp_processor_id();
+ 	struct rq *rq = cpu_rq(cpu);
+-	struct task_struct *curr = rq->curr;
++	struct task_struct *curr;
+ 	struct rq_flags rf;
+ 
++	if (!shadow_tick_enable() || !hmbird_enabled()) {
++		high_res_clear_phase(cpu);
++		return HRTIMER_NORESTART;
++	}
++
+ 	rq_lock(rq, &rf);
++	curr = rq->curr;
+ 	update_rq_clock(rq);
+ 	curr->sched_class->task_tick(rq, curr, 0);
+ 	tick_hit_critical_task(curr, rq);
+diff --git a/kernel/sched/hmbird/hmbird_util_track.c b/kernel/sched/hmbird/hmbird_util_track.c
+index d520a84..592a0f5 100644
 --- a/kernel/sched/hmbird/hmbird_util_track.c
 +++ b/kernel/sched/hmbird/hmbird_util_track.c
-@@ -518,6 +518,7 @@
+@@ -166,10 +166,15 @@ update_task_rq_cpu_cycles(struct task_struct *p, struct rq *rq, int event,
+ 			  u64 wallclock)
+ {
+ 	int cpu = cpu_of(rq);
+-	struct hmbird_sched_rq_stats *srq = &per_cpu(hmbird_sched_rq_stats, cpu_of(rq));
++	struct hmbird_sched_rq_stats *srq = &per_cpu(hmbird_sched_rq_stats, cpu);
++	struct cpufreq_policy *policy = cpufreq_cpu_get_raw(cpu);
+ 
+-	srq->task_exec_scale = DIV64_U64_ROUNDUP(cpu_cur_freq(cpu) *
+-					arch_scale_cpu_capacity(cpu), get_max_freq(cpu));
++	if (likely(policy && policy->cpuinfo.max_freq))
++		srq->task_exec_scale = DIV64_U64_ROUNDUP((u64)policy->cur *
++					arch_scale_cpu_capacity(cpu),
++					policy->cpuinfo.max_freq);
++	else
++		srq->task_exec_scale = arch_scale_cpu_capacity(cpu);
+ }
+ 
+ /*
+@@ -501,6 +506,9 @@ static void slim_walt_irq_work(struct irq_work *irq_work)
+ 	u64 wc;
+ 	unsigned long flags;
+ 
++	if (!READ_ONCE(slim_walt_ctrl) || !hmbird_enabled())
++		return;
++
+ 	cpumask_copy(&lock_cpus, cpu_possible_mask);
+ 
+ 	for_each_cpu(cpu, &lock_cpus) {
+@@ -518,6 +526,7 @@ static void slim_walt_irq_work(struct irq_work *irq_work)
  		hmbird_update_task_ravg(rq->curr, rq, TASK_UPDATE, wc);
  	}
  
@@ -356,9 +536,25 @@
  	cpufreq_update_util(cpu_rq(0), HMBIRD_CPUFREQ_WINDOW_ROLLOVER);
  	spin_lock_irqsave(&new_sched_ravg_window_lock, flags);
  	if (unlikely(new_hmbird_sched_ravg_window != hmbird_sched_ravg_window)) {
+@@ -596,8 +605,11 @@ void slim_walt_enable(int enable)
+ 	if (1 == !!enable) {
+ 		hmbird_sched_stats_init();
+ 		WRITE_ONCE(tick_sched_clock, 0);
+-	} else
+-		slim_walt_ctrl = 0;
++	} else {
++		WRITE_ONCE(slim_walt_ctrl, 0);
++		if (init_irq_work_inited)
++			irq_work_sync(&hmbird_slim_walt_irq_work);
++	}
+ }
+ 
+ void slim_get_cpu_util(int cpu, u64 *util)
+diff --git a/kernel/sched/hmbird/slim.h b/kernel/sched/hmbird/slim.h
+index dffe650..c464b20 100644
 --- a/kernel/sched/hmbird/slim.h
 +++ b/kernel/sched/hmbird/slim.h
-@@ -52,5 +52,6 @@
+@@ -52,5 +52,6 @@ extern struct boost_policy_params boost_policy_params;
  
  #define MAX_GOV_LEN     (16)
  extern char saved_gov[NR_CPUS][MAX_GOV_LEN];

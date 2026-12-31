@@ -234,6 +234,8 @@ static void xcy_finish_request(struct xcy_reclaim_runtime *runtime, enum xcy_rec
 			 */
 			runtime->policy.phase = XCY_SYSTEM_RECLAIM_RATE_WAIT;
 			runtime->policy.episode_actions = 0;
+			runtime->policy.action_seen = 1;
+			runtime->policy.last_action_ms = now;
 			xcy_system_reclaim_set_deadline(&runtime->policy, now,
 							XCY_SYSTEM_RECLAIM_EPISODE_GAP_MS);
 		} else {

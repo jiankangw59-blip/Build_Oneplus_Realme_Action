@@ -95,6 +95,7 @@ struct fp_pmu {
 	struct perf_event *cycles;
 	u64 count, enabled, running, timestamp;
 	u64 contention_at;
+	u64 last_nonidle_ns;
 } ____cacheline_aligned_in_smp;
 
 struct fp_game_cpu {
@@ -166,8 +167,8 @@ static u64 fas_steps, fas_late_steps, fas_overflows, fas_last_rate_generation;
 static u64 fas_task_samples, fas_task_sample_errors, fas_task_sample_ns, fas_task_attempt_ns;
 static u64 fas_critical_mask, fas_task_rollbacks;
 static s64 fas_last_adjustment;
-static struct fp_fas_task_sample *fas_previous_tasks;
-static u32 fas_previous_count;
+static struct fp_fas_task_sample *fas_previous_tasks, *fas_next_tasks;
+static u32 fas_previous_count, fas_previous_cap, fas_next_cap;
 static int render_cpu = -1;
 static pid_t pending_render_tid;
 static struct task_struct *render_task;
@@ -707,8 +708,12 @@ static int start_game_accounting(void)
 static void reset_fas_samples(void)
 {
 	kvfree(fas_previous_tasks);
+	kvfree(fas_next_tasks);
 	fas_previous_tasks = NULL;
+	fas_next_tasks = NULL;
 	fas_previous_count = 0;
+	fas_previous_cap = 0;
+	fas_next_cap = 0;
 	fas_task_sample_ns = 0;
 	fas_task_attempt_ns = 0;
 	fas_util_permille = 0;
@@ -730,13 +735,13 @@ extern int hmbird_register_state_cb(void (*cb)(bool active));
 extern int hmbird_fp_acquire(void);
 extern void hmbird_fp_release(void);
 extern void hmbird_fp_update_fps(unsigned int fps);
-extern void hmbird_fp_tag_task(struct task_struct *p, bool critical);
+extern void hmbird_fp_tag_render(struct task_struct *p, bool critical);
 extern bool hmbird_fp_is_owned(void);
 #else
 static inline int hmbird_fp_acquire(void) { return -ENODEV; }
 static inline void hmbird_fp_release(void) {}
 static inline void hmbird_fp_update_fps(unsigned int fps) {}
-static inline void hmbird_fp_tag_task(struct task_struct *p, bool critical) {}
+static inline void hmbird_fp_tag_render(struct task_struct *p, bool critical) {}
 static inline bool hmbird_fp_is_owned(void) { return false; }
 #endif
 static atomic_t hmbird_active = ATOMIC_INIT(0);
@@ -765,7 +770,7 @@ static void fp_hmbird_clear_render_task(void)
 {
 	if (!render_task)
 		return;
-	hmbird_fp_tag_task(render_task, false);
+	hmbird_fp_tag_render(render_task, false);
 	put_task_struct(render_task);
 	render_task = NULL;
 }
@@ -789,7 +794,7 @@ static void fp_hmbird_sync_render_task(pid_t tid)
 	rcu_read_unlock();
 	if (found) {
 		render_task = found;
-		hmbird_fp_tag_task(render_task, true);
+		hmbird_fp_tag_render(render_task, true);
 	}
 }
 
@@ -1719,6 +1724,8 @@ static void scene_switch(void *data, bool preempt, struct task_struct *previous,
 	    READ_ONCE(applied_generation) != READ_ONCE(generation))
 		return;
 	now = ktime_get_mono_fast_ns();
+	if (!is_idle_task(next))
+		WRITE_ONCE(pmus[raw_smp_processor_id()].last_nonidle_ns, now);
 	/* The previous task is still runnable after losing this CPU. This sees
 	 * local contention even when other CPUs are idle or cannot run it.
 	 */
@@ -1730,7 +1737,8 @@ static void scene_switch(void *data, bool preempt, struct task_struct *previous,
 	    (preempt || prev_state == TASK_RUNNING)) {
 		struct fp_pmu *sample = &pmus[raw_smp_processor_id()];
 
-		contention = !fp_scene_feedback_recent_contention(now, READ_ONCE(sample->contention_at));
+		if (READ_ONCE(scene_capped_policies) != 0)
+			contention = !fp_scene_feedback_recent_contention(now, READ_ONCE(sample->contention_at));
 		WRITE_ONCE(sample->contention_at, now);
 	}
 	if (READ_ONCE(scene_sched_events.watch_kswapd)) {
@@ -1743,8 +1751,8 @@ static void scene_switch(void *data, bool preempt, struct task_struct *previous,
 		u64 kswapd_start = READ_ONCE(scene_sched_events.kswapd.running_ns);
 
 		if (unlikely(prev_kswapd || next_kswapd ||
-			     (kswapd_start && now > kswapd_start &&
-			      now - kswapd_start >= 10000000ULL))) {
+			     (kswapd_start && !READ_ONCE(scene_sched_events.kswapd.sent_stage) &&
+			      now > kswapd_start && now - kswapd_start >= 10000000ULL))) {
 			spin_lock_irqsave(&frame_lock, flags);
 			pulse = fp_scene_event_sched_switch(&scene_sched_events, scene_activity_epoch, now,
 				scene_panel_peak, prev_kswapd, next_kswapd);
@@ -1963,13 +1971,16 @@ static void apply_scene(struct work_struct *work)
 				complete = false;
 				continue;
 			}
-			/* Avoid waking idle CPUs (especially Prime cores) with remote
-			 * perf_event_read_value() IPIs; idle CPUs have zero active demand.
+			/* Avoid waking truly idle CPUs (especially Prime cores) with remote
+			 * perf_event_read_value() IPIs; advance timestamp when idle across
+			 * the whole window so subsequent wakeups don't hit stale dt.
 			 */
-			if (idle_cpu(cpu)) {
+			if (idle_cpu(cpu) &&
+			    READ_ONCE(sample->last_nonidle_ns) <= sample->timestamp) {
 				if (sample_count < FP_SCENE_LIMITER_MAX_CPUS)
 					scene_cpu_samples[sample_count++] =
 						(struct fp_scene_limiter_cpu_sample){cpu, 0, true};
+				sample->timestamp = now;
 				have_data = true;
 				continue;
 			}
@@ -2242,13 +2253,13 @@ static int compare_fas_tasks(const void *a, const void *b)
 	return fp_fas_task_identity(a, b);
 }
 
-/* Process context only. Copy values under RCU; never allocate or take rq locks
- * there. A PID/start-time pair, not a borrowed task pointer, survives the read. */
-static int snapshot_fas_tasks(struct fp_fas_task_sample **out, u32 *out_count)
+/* Process context only. Copy values under RCU into reusable ping-pong buffer;
+ * never allocate or take rq locks under RCU. */
+static int snapshot_fas_tasks(struct fp_fas_task_sample **buf, u32 *buf_cap, u32 *out_count)
 {
-	struct fp_fas_task_sample *samples;
+	struct fp_fas_task_sample *samples = *buf;
 	struct task_struct *task;
-	u32 capacity, count, attempt;
+	u32 capacity = *buf_cap, need, count, attempt;
 	int nr_threads;
 	bool full;
 
@@ -2256,11 +2267,20 @@ static int snapshot_fas_tasks(struct fp_fas_task_sample **out, u32 *out_count)
 		return -ENODEV;
 	/* target's task reference pins its signal struct. nr_threads is signed. */
 	nr_threads = READ_ONCE(target->signal->nr_threads);
-	capacity = (u32)max(nr_threads, 1) + 16U;
+	need = (u32)max(nr_threads, 1) + 16U;
+	if (capacity < need)
+		capacity = need;
 	for (attempt = 0; attempt < 3; attempt++) {
-		samples = kvmalloc_array(capacity, sizeof(*samples), GFP_KERNEL);
-		if (!samples)
-			return -ENOMEM;
+		if (!samples || *buf_cap < capacity) {
+			struct fp_fas_task_sample *grown =
+				kvmalloc_array(capacity, sizeof(*grown), GFP_KERNEL);
+			if (!grown)
+				return -ENOMEM;
+			kvfree(samples);
+			samples = grown;
+			*buf = samples;
+			*buf_cap = capacity;
+		}
 		count = 0;
 		full = false;
 		rcu_read_lock();
@@ -2281,11 +2301,9 @@ static int snapshot_fas_tasks(struct fp_fas_task_sample **out, u32 *out_count)
 		rcu_read_unlock();
 		if (!full) {
 			sort(samples, count, sizeof(*samples), compare_fas_tasks, NULL);
-			*out = samples;
 			*out_count = count;
 			return 0;
 		}
-		kvfree(samples);
 		if (capacity > U32_MAX / 2)
 			return -EOVERFLOW;
 		capacity *= 2;
@@ -2295,7 +2313,6 @@ static int snapshot_fas_tasks(struct fp_fas_task_sample **out, u32 *out_count)
 
 static void sample_fas_tasks(u64 now)
 {
-	struct fp_fas_task_sample *next;
 	struct fp_fas_task_load result;
 	u64 previous_attempt = max(fas_task_attempt_ns, fas_task_sample_ns);
 	u32 count;
@@ -2306,7 +2323,7 @@ static void sample_fas_tasks(u64 now)
 	if (fas_task_sample_ns && now - fas_task_sample_ns >= FP_INACTIVITY_NS)
 		reset_fas_samples();
 	fas_task_attempt_ns = now;
-	error = snapshot_fas_tasks(&next, &count);
+	error = snapshot_fas_tasks(&fas_next_tasks, &fas_next_cap, &count);
 	if (error) {
 		fas_task_sample_errors++;
 		fas_util_permille = 0;
@@ -2315,7 +2332,7 @@ static void sample_fas_tasks(u64 now)
 		return;
 	}
 	if (fas_task_sample_ns) {
-		fp_fas_task_measure(fas_previous_tasks, fas_previous_count, next, count,
+		fp_fas_task_measure(fas_previous_tasks, fas_previous_count, fas_next_tasks, count,
 				    now - fas_task_sample_ns, &result);
 		fas_util_valid = result.valid;
 		fas_util_permille = result.util_permille;
@@ -2324,8 +2341,8 @@ static void sample_fas_tasks(u64 now)
 		if (result.error != FP_FAS_TASK_OK)
 			fas_task_sample_errors++;
 	}
-	kvfree(fas_previous_tasks);
-	fas_previous_tasks = next;
+	swap(fas_previous_tasks, fas_next_tasks);
+	swap(fas_previous_cap, fas_next_cap);
 	fas_previous_count = count;
 	fas_task_sample_ns = now;
 	fas_task_samples++;
@@ -2548,9 +2565,9 @@ static void apply_frame(struct work_struct *work)
 			real_count++;
 		event_count++;
 	}
+	spin_unlock_irqrestore(&frame_lock, flags);
 	if (!event_count || real_count)
 		sample_game_load(now);
-	spin_unlock_irqrestore(&frame_lock, flags);
 	if (fas_last_rate_generation != rate_epoch) {
 		reset_fas_feedback();
 		fas_last_rate_generation = rate_epoch;
@@ -2770,7 +2787,10 @@ static void expire_frame(struct work_struct *work)
 	}
 	reset_frame_history();
 	render_cpu = -1;
+	pending_render_tid = 0;
 	spin_unlock_irqrestore(&frame_lock, flags);
+	fp_hmbird_sync_fps(0);
+	fp_hmbird_clear_render_task();
 	remove_requests();
 	reset_fas_feedback();
 	reset_fas_samples();
@@ -3497,13 +3517,24 @@ long frame_policy_try_prctl(int option, unsigned long arg2, unsigned long arg3,
 
 static void walt_retry_workfn(struct work_struct *work)
 {
-	unsigned long flags;
+	u64 epoch;
 
-	spin_lock_irqsave(&frame_lock, flags);
-	generation++;
-	spin_unlock_irqrestore(&frame_lock, flags);
-	if (READ_ONCE(configured) && READ_ONCE(policy_wq))
-		queue_work(policy_wq, &control_work);
+	mutex_lock(&config_lock);
+	epoch = READ_ONCE(generation);
+	if (configured && applied_generation == epoch && !source_game) {
+		fp_scene_aux_apply(foreground, false, display_off, scene_inactive,
+			source_valid && !observe_only() && (configuration.flags & FP_CPU) &&
+			scene_profile && epoch == READ_ONCE(generation), epoch, &generation);
+		if (fp_scene_aux_walt_deferred() && walt_retry_count < 3 && READ_ONCE(policy_wq)) {
+			walt_retry_count++;
+			mod_delayed_work(policy_wq, &walt_retry_work, msecs_to_jiffies(200));
+		} else {
+			walt_retry_count = 0;
+		}
+	} else {
+		walt_retry_count = 0;
+	}
+	mutex_unlock(&config_lock);
 }
 
 #if IS_ENABLED(CONFIG_HMBIRD_SCHED)

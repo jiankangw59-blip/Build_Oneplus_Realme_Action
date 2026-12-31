@@ -66,6 +66,7 @@ extern int zfb_do_mprotect(unsigned long start, size_t len, unsigned long prot);
 
 struct zfb_mm_cloak {
 	struct hlist_node hnode;
+	struct hlist_node tgid_hnode;
 	struct list_head lnode;
 	struct list_head dead_node;
 	struct rcu_head rcu;
@@ -81,6 +82,7 @@ struct zfb_mm_cloak {
 
 static DEFINE_SPINLOCK(zfb_cloak_lock);
 static DEFINE_HASHTABLE(zfb_cloak_ht, ZFB_CLOAK_HASH_BITS);
+static DEFINE_HASHTABLE(zfb_cloak_tgid_ht, ZFB_CLOAK_HASH_BITS);
 static LIST_HEAD(zfb_cloak_list);
 static unsigned int zfb_cloak_total_count;
 static bool zfb_cloak_hooks_registered;
@@ -105,6 +107,7 @@ static void zfb_cloak_rcu_cb(struct rcu_head *rcu)
 static void zfb_cloak_unlink_locked(struct zfb_mm_cloak *rec, struct list_head *dead)
 {
 	hlist_del_rcu(&rec->hnode);
+	hlist_del_rcu(&rec->tgid_hnode);
 	list_del_init(&rec->lnode);
 	if (zfb_cloak_total_count > 0)
 		zfb_cloak_total_count--;
@@ -123,6 +126,22 @@ static void zfb_cloak_retire_list(struct list_head *dead)
 	}
 }
 
+static inline bool zfb_cloak_has_tgid_rcu(__u32 tgid)
+{
+	struct zfb_mm_cloak *cur;
+	bool found = false;
+
+	rcu_read_lock();
+	hash_for_each_possible_rcu(zfb_cloak_tgid_ht, cur, tgid_hnode, tgid) {
+		if (cur->tgid == tgid) {
+			found = true;
+			break;
+		}
+	}
+	rcu_read_unlock();
+	return found;
+}
+
 static void zfb_cloak_on_exit(void *data, struct task_struct *p)
 {
 	struct zfb_mm_cloak *cur, *tmp;
@@ -139,6 +158,8 @@ static void zfb_cloak_on_exit(void *data, struct task_struct *p)
 		return;
 
 	tgid = (__u32)task_tgid_nr(p);
+	if (likely(!zfb_cloak_has_tgid_rcu(tgid)))
+		return;
 	spin_lock_irqsave(&zfb_cloak_lock, flags);
 	list_for_each_entry_safe(cur, tmp, &zfb_cloak_list, lnode) {
 		if (cur->tgid == tgid)
@@ -166,6 +187,8 @@ static void zfb_cloak_on_exec(void *data, struct task_struct *p, pid_t old_pid,
 		return;
 
 	tgid = (__u32)task_tgid_nr(p);
+	if (likely(!zfb_cloak_has_tgid_rcu(tgid)))
+		return;
 	spin_lock_irqsave(&zfb_cloak_lock, flags);
 	list_for_each_entry_safe(cur, tmp, &zfb_cloak_list, lnode) {
 		if (cur->tgid == tgid && cur->mm != p->mm)
@@ -224,6 +247,18 @@ static inline struct zfb_mm_cloak *zfb_cloak_find_rcu(struct mm_struct *mm)
 		}
 	}
 	return NULL;
+}
+
+bool __zfb_mm_is_cloaked(struct mm_struct *mm)
+{
+	bool hit;
+
+	if (!mm)
+		return false;
+	rcu_read_lock();
+	hit = zfb_cloak_find_rcu(mm) != NULL;
+	rcu_read_unlock();
+	return hit;
 }
 
 bool __zfb_vma_is_cloaked(struct mm_struct *mm, struct vm_area_struct *vma)
@@ -459,6 +494,7 @@ struct zfb_bp_child {
 	struct callback_head arm_work;
 	struct callback_head hit_work;
 	struct work_struct cleanup_work;
+	struct work_struct free_work;
 	struct zfb_session *sess;
 	struct zfb_zygote_cfg *zcfg;
 	struct task_struct *task;
@@ -846,9 +882,9 @@ static void zfb_child_pause_work(struct callback_head *work)
 }
 
 #if defined(CONFIG_HAVE_HW_BREAKPOINT) && defined(CONFIG_ARM64)
-static void zfb_bp_child_free(struct kref *ref)
+static void zfb_bp_child_free_workfn(struct work_struct *w)
 {
-	struct zfb_bp_child *bc = container_of(ref, struct zfb_bp_child, ref);
+	struct zfb_bp_child *bc = container_of(w, struct zfb_bp_child, free_work);
 
 	if (bc->task)
 		put_task_struct(bc->task);
@@ -857,6 +893,14 @@ static void zfb_bp_child_free(struct kref *ref)
 	if (bc->sess)
 		kref_put(&bc->sess->ref, zfb_session_release);
 	kfree(bc);
+}
+
+static void zfb_bp_child_free(struct kref *ref)
+{
+	struct zfb_bp_child *bc = container_of(ref, struct zfb_bp_child, ref);
+
+	INIT_WORK(&bc->free_work, zfb_bp_child_free_workfn);
+	queue_work(system_power_efficient_wq, &bc->free_work);
 }
 
 static void zfb_bp_cleanup_workfn(struct work_struct *w)
@@ -1106,11 +1150,6 @@ static void zfb_child_hit_bp_work(struct callback_head *work)
 		had_list_ref = true;
 	}
 	bp = xchg(&bc->bp, NULL);
-	spin_unlock_irqrestore(&zfb_lock, flags);
-
-	if (bp)
-		unregister_hw_breakpoint(bp);
-
 	if (READ_ONCE(sess->closed) || (current->flags & PF_EXITING)) {
 		skip = true;
 	} else if (appid >= ZFB_MAX_SKIP_APPID || uid == 1053U) {
@@ -1124,6 +1163,10 @@ static void zfb_child_hit_bp_work(struct callback_head *work)
 			skip = true;
 		}
 	}
+	spin_unlock_irqrestore(&zfb_lock, flags);
+
+	if (bp)
+		unregister_hw_breakpoint(bp);
 
 	if (!skip) {
 		if (!zfb_try_in_child_bootstrap(sess, zcfg, uid, bc->orig_lr)) {
@@ -1911,12 +1954,14 @@ static int zfb_release(struct inode *inode, struct file *file)
 {
 	struct zfb_session *sess = file->private_data;
 	struct zfb_waiter *w, *tmp;
+	struct zfb_finish_rec *frec, *frec_tmp;
 #if defined(CONFIG_HAVE_HW_BREAKPOINT) && defined(CONFIG_ARM64)
 	struct zfb_bp_child *bc, *bc_tmp;
 	LIST_HEAD(dead_bps);
 #endif
 	struct zfb_zygote_cfg *old_cfgs[ZFB_MAX_WATCHED];
 	LIST_HEAD(to_wake);
+	LIST_HEAD(dead_finishes);
 	unsigned long flags;
 	unsigned int i;
 	bool last = false;
@@ -1954,7 +1999,24 @@ static int zfb_release(struct inode *inode, struct file *file)
 		WRITE_ONCE(w->released, true);
 		list_add_tail(&w->wake_node, &to_wake);
 	}
+	list_for_each_entry_safe(frec, frec_tmp, &zfb_finish_recs, node) {
+		if (frec->sess == sess) {
+			list_del_init(&frec->node);
+			if (zfb_finish_count > 0)
+				zfb_finish_count--;
+			list_add_tail(&frec->node, &dead_finishes);
+		}
+	}
 	spin_unlock_irqrestore(&zfb_lock, flags);
+
+	list_for_each_entry_safe(frec, frec_tmp, &dead_finishes, node) {
+		list_del_init(&frec->node);
+		if (frec->zcfg)
+			kref_put(&frec->zcfg->ref, zfb_zcfg_release);
+		if (frec->sess)
+			kref_put(&frec->sess->ref, zfb_session_release);
+		kfree(frec);
+	}
 
 #if defined(CONFIG_HAVE_HW_BREAKPOINT) && defined(CONFIG_ARM64)
 	list_for_each_entry_safe(bc, bc_tmp, &dead_bps, dead_node) {
@@ -2081,6 +2143,7 @@ static void zfb_cloak_append_current_range(unsigned long start, unsigned long en
 	if (!fresh)
 		return;
 	INIT_HLIST_NODE(&fresh->hnode);
+	INIT_HLIST_NODE(&fresh->tgid_hnode);
 	INIT_LIST_HEAD(&fresh->lnode);
 	INIT_LIST_HEAD(&fresh->dead_node);
 	INIT_WORK(&fresh->free_work, zfb_cloak_free_work);
@@ -2123,6 +2186,7 @@ static void zfb_cloak_append_current_range(unsigned long start, unsigned long en
 	}
 	if (!found && zfb_cloak_total_count < ZFB_MAX_CLOAK_RECS) {
 		hash_add_rcu(zfb_cloak_ht, &fresh->hnode, (unsigned long)fresh->mm);
+		hash_add_rcu(zfb_cloak_tgid_ht, &fresh->tgid_hnode, fresh->tgid);
 		list_add_tail(&fresh->lnode, &zfb_cloak_list);
 		zfb_cloak_total_count++;
 		atomic_inc(&zfb_cloak_active_count);
@@ -2249,6 +2313,7 @@ static long zfb_handle_map_cloak(unsigned long op, unsigned long arg3,
 		if (!rec)
 			return -ENOMEM;
 		INIT_HLIST_NODE(&rec->hnode);
+		INIT_HLIST_NODE(&rec->tgid_hnode);
 		INIT_LIST_HEAD(&rec->lnode);
 		INIT_LIST_HEAD(&rec->dead_node);
 		INIT_WORK(&rec->free_work, zfb_cloak_free_work);
@@ -2283,6 +2348,7 @@ static long zfb_handle_map_cloak(unsigned long op, unsigned long arg3,
 		}
 		if (zfb_cloak_total_count < ZFB_MAX_CLOAK_RECS) {
 			hash_add_rcu(zfb_cloak_ht, &rec->hnode, (unsigned long)rec->mm);
+			hash_add_rcu(zfb_cloak_tgid_ht, &rec->tgid_hnode, rec->tgid);
 			list_add_tail(&rec->lnode, &zfb_cloak_list);
 			zfb_cloak_total_count++;
 			if (rec->active)

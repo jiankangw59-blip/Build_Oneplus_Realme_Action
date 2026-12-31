@@ -107,8 +107,9 @@ static int xcy_safe_dir(const char *path, kuid_t uid, umode_t forbidden)
 	return error;
 }
 
-static int xcy_read_policy_file(struct xcy_policy_file *input, size_t limit,
-				kuid_t owner, bool optional, umode_t forbidden)
+static int xcy_read_policy_file_owners(struct xcy_policy_file *input, size_t limit,
+				       kuid_t owner, bool allow_root, bool optional,
+				       umode_t forbidden)
 {
 	struct file *file = xcy_policy_open(input->path, O_RDONLY);
 	struct kstat after;
@@ -124,7 +125,9 @@ static int xcy_read_policy_file(struct xcy_policy_file *input, size_t limit,
 	error = vfs_getattr(&file->f_path, &input->stamp, STATX_BASIC_STATS, AT_STATX_SYNC_AS_STAT);
 	if (error)
 		goto out;
-	if (!S_ISREG(input->stamp.mode) || !uid_eq(input->stamp.uid, owner) ||
+	if (!S_ISREG(input->stamp.mode) ||
+	    (!uid_eq(input->stamp.uid, owner) &&
+	     !(allow_root && uid_eq(input->stamp.uid, GLOBAL_ROOT_UID))) ||
 	    (input->stamp.mode & forbidden) || input->stamp.size < 0 || input->stamp.size > limit) {
 		error = -EACCES;
 		goto out;
@@ -152,6 +155,12 @@ static int xcy_read_policy_file(struct xcy_policy_file *input, size_t limit,
 out:
 	fput(file);
 	return error;
+}
+
+static int xcy_read_policy_file(struct xcy_policy_file *input, size_t limit,
+				kuid_t owner, bool optional, umode_t forbidden)
+{
+	return xcy_read_policy_file_owners(input, limit, owner, false, optional, forbidden);
 }
 
 static bool xcy_file_current(const struct xcy_policy_file *input)
@@ -258,12 +267,20 @@ static int xcy_policy_names(struct xcy_policy_file *input, struct xcy_reclaim_na
 	return 0;
 }
 
+static char cached_boot_id[64];
+static bool cached_boot_id_valid;
+
 static int xcy_read_boot_id(char *buffer, size_t capacity)
 {
-	struct file *file = xcy_policy_open("/proc/sys/kernel/random/boot_id", O_RDONLY);
+	struct file *file;
 	loff_t pos = 0;
 	ssize_t length;
 
+	if (likely(cached_boot_id_valid)) {
+		strscpy(buffer, cached_boot_id, capacity);
+		return 0;
+	}
+	file = xcy_policy_open("/proc/sys/kernel/random/boot_id", O_RDONLY);
 	if (IS_ERR(file))
 		return PTR_ERR(file);
 	length = kernel_read(file, buffer, capacity - 1, &pos);
@@ -271,7 +288,11 @@ static int xcy_read_boot_id(char *buffer, size_t capacity)
 	if (length != 37 || buffer[36] != '\n')
 		return -EIO;
 	buffer[36] = 0;
-	return xcy_boot_uuid_relation(buffer, buffer) == 1 ? 0 : -EINVAL;
+	if (xcy_boot_uuid_relation(buffer, buffer) != 1)
+		return -EINVAL;
+	strscpy(cached_boot_id, buffer, sizeof(cached_boot_id));
+	cached_boot_id_valid = true;
+	return 0;
 }
 
 static bool xcy_lease_owner(const xcy_sync_lease_t *lease)
@@ -342,12 +363,9 @@ static int xcy_read_scene(struct xcy_policy_file *input, u64 max_age,
 		return -EACCES;
 	input->path = XCY_SCENE_DIR "/" XCY_SCENE_NAME;
 	error = xcy_safe_dir(XCY_SCENE_DIR, uid, 0);
-	if (!error) {
+	if (!error)
 		/* Forbid group/world writes while allowing 0644 from WinStateDaemon (Scene UID or root). */
-		error = xcy_read_policy_file(input, 32768, uid, false, 0022);
-		if (error == -EACCES)
-			error = xcy_read_policy_file(input, 32768, GLOBAL_ROOT_UID, false, 0022);
-	}
+		error = xcy_read_policy_file_owners(input, 32768, uid, true, false, 0022);
 	if (!error)
 		error = xcy_reclaim_scene_parse(input->data, ktime_get_real_seconds(),
 						input->stamp.mtime.tv_sec, ktime_to_ms(ktime_get_boottime()),
@@ -382,7 +400,7 @@ static void xcy_refresh_scene(struct work_struct *work)
 				scene_watch_rearm = false;
 			}
 		}
-		ready = !xcy_read_scene(&input, cached_scene_valid_ms, &frame) && xcy_file_current(&input);
+		ready = !xcy_read_scene(&input, cached_scene_valid_ms, &frame);
 		revert_creds(previous);
 	}
 	scene_ready = ready;
@@ -533,15 +551,18 @@ void xcy_reclaim_policy_put(struct xcy_reclaim_policy *policy)
 	kfree(policy);
 }
 
-static bool xcy_policy_files_current(const struct xcy_reclaim_policy *policy)
+static bool xcy_policy_files_current(const struct xcy_reclaim_policy *policy,
+				     bool check_static)
 {
 	size_t i;
 
 	if (!policy->static_part)
 		return false;
-	for (i = 0; i < XCY_STATIC_INPUTS; ++i)
-		if (!xcy_file_current(&policy->static_part->files[i]))
-			return false;
+	if (check_static) {
+		for (i = 0; i < XCY_STATIC_INPUTS; ++i)
+			if (!xcy_file_current(&policy->static_part->files[i]))
+				return false;
+	}
 	for (i = XCY_STATIC_INPUTS; i < XCY_INPUTS; ++i)
 		if (!xcy_file_current(&policy->files[i]))
 			return false;
@@ -597,7 +618,7 @@ int xcy_reclaim_policy_get(struct xcy_reclaim_protection *protection, u64 *grace
 		error = xcy_read_sync(&files[XCY_SYNC], protection);
 	if (!error)
 		error = xcy_read_scene(&files[XCY_SCENE], scene_valid_ms, &policy->scene);
-	if (!error && !xcy_policy_files_current(policy))
+	if (!error && !xcy_policy_files_current(policy, false))
 		error = -ESTALE;
 	revert_creds(previous);
 	if (!error) {
@@ -643,7 +664,7 @@ bool xcy_reclaim_policy_current(const struct xcy_reclaim_policy *policy)
 			valid = true;
 		} else {
 			previous = override_creds(policy_cred);
-			valid = xcy_policy_files_current(policy);
+			valid = xcy_policy_files_current(policy, true);
 			revert_creds(previous);
 			if (valid) {
 				last_checked_gen = policy->authority;

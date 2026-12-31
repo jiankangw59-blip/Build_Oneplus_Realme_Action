@@ -158,7 +158,7 @@ diff --git a/mm/page_io.c b/mm/page_io.c
 +	unsigned int cpu;
 +
 +	current->flags |= PF_MEMALLOC | PF_KSWAPD;
-+	set_user_nice(current, 5);
++	set_user_nice(current, 0);
 +	cpumask_clear(&allowed);
 +	for_each_possible_cpu(cpu)
 +		if (cpu < 6)

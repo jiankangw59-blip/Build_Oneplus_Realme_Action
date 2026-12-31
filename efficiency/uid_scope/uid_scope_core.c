@@ -35,6 +35,7 @@
 #include "uid_scope_table.h"
 
 struct uid_scope_snapshot {
+	struct rcu_head rcu;
 	u32 caller_count;
 	u32 total_targets;
 	u64 generation;
@@ -138,10 +139,8 @@ static long uid_scope_cmd_clear(void)
 		static_branch_disable(&uid_scope_active_key);
 	mutex_unlock(&uid_scope_write_lock);
 
-	if (old) {
-		synchronize_rcu();
-		kvfree(old);
-	}
+	if (old)
+		kvfree_rcu(old, rcu);
 
 	return 0;
 }
@@ -200,10 +199,8 @@ static long uid_scope_cmd_set_table(const void __user *user_ptr)
 		static_branch_enable(&uid_scope_active_key);
 	mutex_unlock(&uid_scope_write_lock);
 
-	if (old) {
-		synchronize_rcu();
-		kvfree(old);
-	}
+	if (old)
+		kvfree_rcu(old, rcu);
 
 	return 0;
 }

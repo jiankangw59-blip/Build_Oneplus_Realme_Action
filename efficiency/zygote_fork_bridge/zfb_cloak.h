@@ -8,6 +8,7 @@
 
 extern atomic_t zfb_cloak_active_count;
 
+bool __zfb_mm_is_cloaked(struct mm_struct *mm);
 bool __zfb_vma_is_cloaked(struct mm_struct *mm, struct vm_area_struct *vma);
 bool __zfb_addr_is_cloaked(struct mm_struct *mm, unsigned long start, unsigned long end);
 void __zfb_cloak_mask_pagemap(struct mm_struct *mm, unsigned long start_vaddr,
@@ -20,6 +21,13 @@ struct vm_area_struct *__zfb_resolve_map_files_vma(struct mm_struct *mm,
 						   struct vm_area_struct *vma,
 						   unsigned long vm_start,
 						   unsigned long vm_end);
+
+static inline bool zfb_mm_is_cloaked(struct mm_struct *mm)
+{
+	if (likely(atomic_read(&zfb_cloak_active_count) == 0))
+		return false;
+	return __zfb_mm_is_cloaked(mm);
+}
 
 static inline bool zfb_vma_is_cloaked(struct mm_struct *mm, struct vm_area_struct *vma)
 {

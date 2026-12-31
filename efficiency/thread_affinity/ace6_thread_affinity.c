@@ -13,6 +13,8 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/pid.h>
+#include <linux/rcupdate.h>
+#include <linux/slab.h>
 #include <linux/sched/cputime.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
@@ -51,6 +53,7 @@ struct affinity_state {
 
 struct thread_lease {
 	struct hlist_node node;
+	struct rcu_head rcu;
 	struct task_struct *task;
 	struct affinity_state original;
 	struct affinity_state applied;
@@ -91,6 +94,7 @@ struct proc_name_entry {
 	struct mm_struct *mm;
 	unsigned long arg_start;
 	u64 start_boottime;
+	bool ignored;
 	char name[PROCESS_NAME_LEN];
 };
 static struct proc_name_entry proc_name_cache[PROC_NAME_CACHE_SIZE];
@@ -119,6 +123,22 @@ static unsigned int scene_captured_groups, scene_captured_threads;
 static atomic_t pending;
 static atomic_long_t dropped, changed, clamped, failed, adapted, exit_skipped;
 
+static bool has_lease_rcu(struct task_struct *task)
+{
+	struct thread_lease *lease;
+	bool found = false;
+
+	rcu_read_lock();
+	hash_for_each_possible_rcu(leases, lease, node, (unsigned long)task) {
+		if (lease->task == task) {
+			found = true;
+			break;
+		}
+	}
+	rcu_read_unlock();
+	return found;
+}
+
 static struct thread_lease *find_lease(struct task_struct *task)
 {
 	struct thread_lease *lease;
@@ -132,9 +152,9 @@ static struct thread_lease *find_lease(struct task_struct *task)
 
 static void free_lease(struct thread_lease *lease)
 {
-	hash_del(&lease->node);
+	hash_del_rcu(&lease->node);
 	put_task_struct(lease->task);
-	kfree(lease);
+	kfree_rcu(lease, rcu);
 	lease_count--;
 }
 
@@ -196,9 +216,12 @@ static bool process_name(struct task_struct *task, char name[PROCESS_NAME_LEN])
 	entry = &proc_name_cache[(unsigned int)tgid & (PROC_NAME_CACHE_SIZE - 1)];
 	if (entry->tgid == tgid && entry->mm == mm && entry->arg_start == start &&
 	    entry->start_boottime == start_bt) {
-		memcpy(name, entry->name, PROCESS_NAME_LEN);
+		bool ignored = entry->ignored;
+
+		if (!ignored)
+			memcpy(name, entry->name, PROCESS_NAME_LEN);
 		mmput(mm);
-		return true;
+		return !ignored;
 	}
 	mmput(mm);
 	size = access_process_vm(task, start, name, PROCESS_NAME_LEN - 1, FOLL_FORCE);
@@ -208,14 +231,24 @@ static bool process_name(struct task_struct *task, char name[PROCESS_NAME_LEN])
 	base = strrchr(name, '/');
 	if (base)
 		memmove(name, base + 1, strlen(base + 1) + 1);
-	if (!*name || strstr(name, "zygote"))
+	if (!*name || strstr(name, "zygote")) {
+		if (*name) {
+			entry->tgid = tgid;
+			entry->mm = mm;
+			entry->arg_start = start;
+			entry->start_boottime = start_bt;
+			entry->ignored = true;
+			entry->name[0] = '\0';
+		}
 		return false;
+	}
 	if (strcmp(name, "<pre-initialized>") && strcmp(name, "main") &&
 	    strncmp(name, "app_process", 11)) {
 		entry->tgid = tgid;
 		entry->mm = mm;
 		entry->arg_start = start;
 		entry->start_boottime = start_bt;
+		entry->ignored = false;
 		strscpy(entry->name, name, sizeof(entry->name));
 	}
 	return true;
@@ -494,7 +527,7 @@ static void apply_task(struct task_struct *task, struct task_struct *parent, con
 			lease->task = task;
 			lease->original = original;
 			lease->applied = observed;
-			hash_add(leases, &lease->node, (unsigned long)task);
+			hash_add_rcu(leases, &lease->node, (unsigned long)task);
 			lease_count++;
 			created = true;
 		}
@@ -573,7 +606,7 @@ static void sample_game(struct work_struct *work)
 		struct game_sample *sample = &game_next[i];
 		u64 delta;
 
-		sample->runtime = task_sched_runtime(sample->task);
+		sample->runtime = READ_ONCE(sample->task->se.sum_exec_runtime);
 		while (old < game_count && game_samples[old].tid < sample->tid)
 			old++;
 		if (old == game_count || game_samples[old].task != sample->task ||
@@ -682,13 +715,14 @@ static void run_event(struct work_struct *work)
 		apply_task(event->task, event->parent, NULL);
 		/* Event-driven re-ranking: if a game spawns/renames a new thread
 		 * after loading-screen finalization, schedule a single re-evaluation
-		 * pass instead of polling.
+		 * pass with a 15s cooldown instead of polling or thrashing.
 		 */
 		if (game_leader && game_finalized &&
 		    event->task->group_leader == game_leader &&
 		    event->task != game_rank[0] &&
 		    event->task != game_rank[1] &&
-		    event->task != game_rank[2]) {
+		    event->task != game_rank[2] &&
+		    (!game_time || ktime_get_ns() - game_time >= 15000000000ULL)) {
 			game_finalized = false;
 			game_passes = GAME_SAMPLES > 4 ? GAME_SAMPLES - 4 : 0;
 			game_deadline = jiffies + GAME_GATE_TIMEOUT;
@@ -795,6 +829,15 @@ static void on_exec(void *data, struct task_struct *task, pid_t old_pid,
 static void on_exit(void *data, struct task_struct *task)
 {
 	frame_policy_task_event(task);
+	if (!READ_ONCE(enabled) || (READ_ONCE(task->flags) & PF_KTHREAD))
+		return;
+	if (task != READ_ONCE(game_leader) &&
+	    task != READ_ONCE(game_rank[0]) &&
+	    task != READ_ONCE(game_rank[1]) &&
+	    task != READ_ONCE(game_rank[2]) &&
+	    task_pid_nr(task) != task_tgid_nr(task) &&
+	    !has_lease_rcu(task))
+		return;
 	queue_event(task, NULL, true, false);
 }
 
@@ -1327,8 +1370,11 @@ static void hmbird_workfn(struct work_struct *work)
 				restore_lease(lease);
 		}
 	} else if (!capture_snapshot(&scene_groups, NULL, NULL, true)) {
-		if (!capture_snapshot(&snapshot, NULL, scene, true))
-			apply_snapshot(NULL, true);
+		struct scene_context prev_non_game = *scene;
+
+		prev_non_game.game = false;
+		if (!capture_snapshot(&snapshot, &prev_non_game, scene, true))
+			apply_snapshot(&prev_non_game, true);
 		release_snapshot(&snapshot);
 		release_snapshot(&scene_groups);
 	}

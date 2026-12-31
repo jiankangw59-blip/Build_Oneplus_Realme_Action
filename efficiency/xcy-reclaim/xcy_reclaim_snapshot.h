@@ -257,33 +257,158 @@ static inline int xcy_memory_fresh(uint64_t stamp, uint64_t now, uint64_t max_ag
     return stamp > 0 && stamp <= now && now - stamp <= max_age;
 }
 
+static inline uint32_t xcy_owner_sort_key(const xcy_memory_process_t *p, int mode) {
+    if (mode == 0) return p->pid;
+    if (mode == 1) return xcy_memory_kernel_uid(p);
+    return p->uid;
+}
+
+static inline void xcy_owner_sift_down(const xcy_memory_process_t *items, uint32_t *idx,
+                                       size_t start, size_t end, int mode) {
+    size_t root = start;
+    while (root * 2 + 1 <= end) {
+        size_t child = root * 2 + 1;
+        size_t sw = root;
+        if (xcy_owner_sort_key(&items[idx[sw]], mode) <
+            xcy_owner_sort_key(&items[idx[child]], mode))
+            sw = child;
+        if (child + 1 <= end &&
+            xcy_owner_sort_key(&items[idx[sw]], mode) <
+            xcy_owner_sort_key(&items[idx[child + 1]], mode))
+            sw = child + 1;
+        if (sw == root) return;
+        {
+            uint32_t tmp = idx[root];
+            idx[root] = idx[sw];
+            idx[sw] = tmp;
+        }
+        root = sw;
+    }
+}
+
+static inline void xcy_owner_heapsort(const xcy_memory_process_t *items, uint32_t *idx,
+                                      size_t n, int mode) {
+    size_t i;
+    if (n < 2) return;
+    for (i = n / 2; i > 0; --i)
+        xcy_owner_sift_down(items, idx, i - 1, n - 1, mode);
+    for (i = n - 1; i > 0; --i) {
+        uint32_t tmp = idx[0];
+        idx[0] = idx[i];
+        idx[i] = tmp;
+        xcy_owner_sift_down(items, idx, 0, i - 1, mode);
+    }
+}
+
 /* A unique third-party owner cannot also belong to a declared shared UID, or
  * share its exact UID with another package. The helper must additionally use
  * PM's full UID package list: absence from this frame proves no exclusivity. */
 static inline int xcy_memory_owners_consistent(const xcy_memory_snapshot_t *snapshot) {
+    size_t n = snapshot->count;
+    uint32_t *idx;
     size_t i, j;
-    for (i = 0; i < snapshot->count; ++i) {
-        const xcy_memory_process_t *a = &snapshot->items[i];
-        for (j = 0; j < i; ++j) {
-            const xcy_memory_process_t *b = &snapshot->items[j];
-            if (a->pid == b->pid) return 0;
-            if (!(a->flags & XCY_MEMORY_IDENTITY_VALID) ||
-                !(b->flags & XCY_MEMORY_IDENTITY_VALID))
-                continue;
-            /* A single Linux isolated UID cannot authorize two different
-             * owners, including a second row pretending to be unassociated. */
-            if (xcy_memory_kernel_uid(a) == xcy_memory_kernel_uid(b) &&
-                (xcy_memory_kernel_uid(a) != a->uid || xcy_memory_kernel_uid(b) != b->uid) &&
-                (a->uid != b->uid || strcmp(a->pkg, b->pkg) != 0)) return 0;
-            if (a->uid != b->uid) continue;
-            if (a->classification != XCY_MEMORY_CLASS_THIRD_PARTY &&
-                b->classification != XCY_MEMORY_CLASS_THIRD_PARTY) continue;
-            if (a->classification == XCY_MEMORY_CLASS_SHARED_UID ||
-                b->classification == XCY_MEMORY_CLASS_SHARED_UID) return 0;
-            if (strcmp(a->pkg, "-") != 0 && strcmp(b->pkg, "-") != 0 &&
-                strcmp(a->pkg, b->pkg) != 0) return 0;
+
+    if (n < 2) return 1;
+    idx = (n > 16) ? (uint32_t *)xcy_snapshot_calloc(n, sizeof(uint32_t)) : NULL;
+    if (!idx) {
+        for (i = 0; i < n; ++i) {
+            const xcy_memory_process_t *a = &snapshot->items[i];
+            for (j = 0; j < i; ++j) {
+                const xcy_memory_process_t *b = &snapshot->items[j];
+                if (a->pid == b->pid) return 0;
+                if (!(a->flags & XCY_MEMORY_IDENTITY_VALID) ||
+                    !(b->flags & XCY_MEMORY_IDENTITY_VALID))
+                    continue;
+                if (xcy_memory_kernel_uid(a) == xcy_memory_kernel_uid(b) &&
+                    (xcy_memory_kernel_uid(a) != a->uid || xcy_memory_kernel_uid(b) != b->uid) &&
+                    (a->uid != b->uid || strcmp(a->pkg, b->pkg) != 0)) return 0;
+                if (a->uid != b->uid) continue;
+                if (a->classification != XCY_MEMORY_CLASS_THIRD_PARTY &&
+                    b->classification != XCY_MEMORY_CLASS_THIRD_PARTY) continue;
+                if (a->classification == XCY_MEMORY_CLASS_SHARED_UID ||
+                    b->classification == XCY_MEMORY_CLASS_SHARED_UID) return 0;
+                if (strcmp(a->pkg, "-") != 0 && strcmp(b->pkg, "-") != 0 &&
+                    strcmp(a->pkg, b->pkg) != 0) return 0;
+            }
+        }
+        return 1;
+    }
+
+    for (i = 0; i < n; ++i) idx[i] = (uint32_t)i;
+
+    /* Pass 1: unique PIDs. */
+    xcy_owner_heapsort(snapshot->items, idx, n, 0);
+    for (i = 1; i < n; ++i) {
+        if (snapshot->items[idx[i - 1]].pid == snapshot->items[idx[i]].pid) {
+            xcy_snapshot_free(idx);
+            return 0;
         }
     }
+
+    /* Pass 2: isolated kernel_uid consistency. */
+    xcy_owner_heapsort(snapshot->items, idx, n, 1);
+    for (i = 0; i < n; ) {
+        uint32_t kuid = xcy_memory_kernel_uid(&snapshot->items[idx[i]]);
+        const xcy_memory_process_t *first_valid = NULL;
+        int has_isolated = 0, mismatch = 0;
+        for (j = i; j < n && xcy_memory_kernel_uid(&snapshot->items[idx[j]]) == kuid; ++j) {
+            const xcy_memory_process_t *p = &snapshot->items[idx[j]];
+            if (!(p->flags & XCY_MEMORY_IDENTITY_VALID)) continue;
+            if (kuid != p->uid) has_isolated = 1;
+            if (!first_valid) {
+                first_valid = p;
+            } else if (p->uid != first_valid->uid || strcmp(p->pkg, first_valid->pkg) != 0) {
+                mismatch = 1;
+            }
+        }
+        if (has_isolated && mismatch) {
+            xcy_snapshot_free(idx);
+            return 0;
+        }
+        i = j;
+    }
+
+    /* Pass 3: third-party UID exclusivity. */
+    xcy_owner_heapsort(snapshot->items, idx, n, 2);
+    for (i = 0; i < n; ) {
+        uint32_t uid = snapshot->items[idx[i]].uid;
+        int has_tp = 0, has_shared = 0;
+        const char *tp_pkg = NULL;
+        for (j = i; j < n && snapshot->items[idx[j]].uid == uid; ++j) {
+            const xcy_memory_process_t *p = &snapshot->items[idx[j]];
+            if (!(p->flags & XCY_MEMORY_IDENTITY_VALID)) continue;
+            if (p->classification == XCY_MEMORY_CLASS_THIRD_PARTY) {
+                has_tp = 1;
+                if (strcmp(p->pkg, "-") != 0) {
+                    if (!tp_pkg) tp_pkg = p->pkg;
+                    else if (strcmp(tp_pkg, p->pkg) != 0) {
+                        xcy_snapshot_free(idx);
+                        return 0;
+                    }
+                }
+            } else if (p->classification == XCY_MEMORY_CLASS_SHARED_UID) {
+                has_shared = 1;
+            }
+        }
+        if (has_tp && has_shared) {
+            xcy_snapshot_free(idx);
+            return 0;
+        }
+        if (tp_pkg) {
+            size_t k;
+            for (k = i; k < j; ++k) {
+                const xcy_memory_process_t *p = &snapshot->items[idx[k]];
+                if (!(p->flags & XCY_MEMORY_IDENTITY_VALID)) continue;
+                if (strcmp(p->pkg, "-") != 0 && strcmp(p->pkg, tp_pkg) != 0) {
+                    xcy_snapshot_free(idx);
+                    return 0;
+                }
+            }
+        }
+        i = j;
+    }
+
+    xcy_snapshot_free(idx);
     return 1;
 }
 

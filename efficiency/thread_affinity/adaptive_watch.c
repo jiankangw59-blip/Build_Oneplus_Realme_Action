@@ -44,6 +44,10 @@ static int open_affinity_control(void)
 #define VISIBLE_SIZE 1024
 #define NOTICE_SIZE (PACKAGE_SIZE + 2 * VISIBLE_SIZE + 64)
 #define SNAPSHOT_EVENTS (IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM)
+#define DIRTY_SCENE (1 << 0)
+#define DIRTY_PANEL (1 << 1)
+#define DIRTY_GAMES (1 << 2)
+#define DIRTY_ALL   (DIRTY_SCENE | DIRTY_PANEL | DIRTY_GAMES)
 
 struct source {
 	char *directory;
@@ -55,6 +59,7 @@ static bool feedback_initialized;
 static char current_boot_id[SCENE_BOOT_ID_SIZE];
 static uint64_t current_boot_count;
 static int feedback_timer = -1, producer_watch = -1;
+static int cached_display_off = -1;
 static struct scene_provenance admitted;
 static struct stat admitted_record;
 static struct {
@@ -453,6 +458,7 @@ static int submit_context(int ctl, const char *node, const char *brightness, con
 	if (read_scene(node, foreground, visible, windowed, &feedback_fresh))
 		return -1;
 	off = display_off(brightness);
+	cached_display_off = off ? 1 : 0;
 	game = !off && is_scene_game(games, foreground);
 	if (feedback_fresh && (off || game))
 		feedback_fresh = renew_feedback(-1, NULL);
@@ -542,7 +548,7 @@ static int read_events(int fd, const struct source *scene, const struct source *
 {
 	char buffer[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
 	ssize_t size = read(fd, buffer, sizeof(buffer));
-	bool changed = false;
+	int mask = 0;
 
 	if (size < 0)
 		return errno == EINTR || errno == EAGAIN ? 0 : -1;
@@ -558,17 +564,21 @@ static int read_events(int fd, const struct source *scene, const struct source *
 		}
 		if (event->mask & IN_Q_OVERFLOW) {
 			game_cache.dirty = true;
-			changed = true;
+			mask |= DIRTY_ALL;
 		} else if (event->wd == panel_watch ||
-		    (event->len && ((event->wd == scene->watch && !strcmp(event->name, scene->name)) ||
-		     (event->wd == brightness->watch && !strcmp(event->name, brightness->name))))) {
-			changed = true;
-		} else if (event->len && event->wd == games->watch && !strcmp(event->name, games->name)) {
+			   (event->len && event->wd == brightness->watch &&
+			    !strcmp(event->name, brightness->name))) {
+			mask |= DIRTY_PANEL;
+		} else if (event->len && event->wd == scene->watch &&
+			   !strcmp(event->name, scene->name)) {
+			mask |= DIRTY_SCENE;
+		} else if (event->len && event->wd == games->watch &&
+			   !strcmp(event->name, games->name)) {
 			game_cache.dirty = true;
-			changed = true;
+			mask |= DIRTY_GAMES;
 		}
 	}
-	return changed;
+	return mask;
 }
 
 int watch_context(const char *node, const char *brightness, const char *games)
@@ -630,7 +640,10 @@ int watch_context(const char *node, const char *brightness, const char *games)
 
 			if (dirty < 0)
 				goto out;
-			context_dirty = dirty;
+			if (dirty == DIRTY_PANEL && cached_display_off >= 0 &&
+			    (display_off(brightness) ? 1 : 0) == cached_display_off)
+				dirty = 0;
+			context_dirty = dirty != 0;
 		}
 		if (events[2].revents & (POLLERR | POLLHUP | POLLNVAL)) {
 			close(feedback_timer);

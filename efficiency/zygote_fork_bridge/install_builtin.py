@@ -33,7 +33,8 @@ CLOAK_INCLUDE_LINE = "#include <linux/zfb_cloak.h>\n"
 TM_SHOW_MAP_SKIP_SEAM = "\tconst char *name = NULL;\n\n\tif (file) {\n"
 TM_SHOW_MAP_SKIP_HOOK = (
     "\tconst char *name = NULL;\n\n"
-    "\tif (mm && (zfb_vma_is_cloaked(mm, vma) || zfb_vma_is_coalesced_tail(mm, vma)))\n"
+    "\tif (mm && zfb_mm_is_cloaked(mm) &&\n"
+    "\t    (zfb_vma_is_cloaked(mm, vma) || zfb_vma_is_coalesced_tail(mm, vma)))\n"
     "\t\treturn;\n\n"
     "\tif (file) {\n"
 )
@@ -62,9 +63,10 @@ TM_SHOW_SMAP_TOP_HOOK = (
     "{\n"
     "\tstruct vm_area_struct *vma = v;\n"
     "\tstruct mem_size_stats mss;\n"
-    "\tunsigned long zfb_end;\n\n"
-    "\tif (vma->vm_mm && (zfb_vma_is_cloaked(vma->vm_mm, vma) ||\n"
-    "\t\t\t   zfb_vma_is_coalesced_tail(vma->vm_mm, vma)))\n"
+    "\tunsigned long zfb_end;\n"
+    "\tbool zfb_cloaked = vma->vm_mm && zfb_mm_is_cloaked(vma->vm_mm);\n\n"
+    "\tif (zfb_cloaked && (zfb_vma_is_cloaked(vma->vm_mm, vma) ||\n"
+    "\t\t\t    zfb_vma_is_coalesced_tail(vma->vm_mm, vma)))\n"
     "\t\treturn 0;\n"
 )
 
@@ -76,7 +78,7 @@ TM_SHOW_SMAP_BODY_PAD_SEAM = (
 TM_SHOW_SMAP_BODY_PAD_HOOK = (
     "\tsmap_gather_stats(vma, &mss, 0);\n"
     "\tzfb_end = VMA_PAD_START(vma);\n"
-    "\tif (vma->vm_mm) {\n"
+    "\tif (zfb_cloaked) {\n"
     "\t\tzfb_end = zfb_vma_coalesced_end(vma->vm_mm, vma, zfb_end);\n"
     "\t\tif (zfb_end > VMA_PAD_START(vma)) {\n"
     "\t\t\tunsigned long zfb_scan = vma->vm_end;\n\n"
@@ -107,7 +109,7 @@ TM_SHOW_SMAP_BODY_NOPAD_SEAM = (
 TM_SHOW_SMAP_BODY_NOPAD_HOOK = (
     "\tsmap_gather_stats(vma, &mss, 0);\n"
     "\tzfb_end = vma->vm_end;\n"
-    "\tif (vma->vm_mm) {\n"
+    "\tif (zfb_cloaked) {\n"
     "\t\tzfb_end = zfb_vma_coalesced_end(vma->vm_mm, vma, zfb_end);\n"
     "\t\tif (zfb_end > vma->vm_end) {\n"
     "\t\t\tunsigned long zfb_scan = vma->vm_end;\n\n"

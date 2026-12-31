@@ -232,7 +232,7 @@ diff --git a/mm/Kconfig b/mm/Kconfig
 diff --git a/mm/vmscan.c b/mm/vmscan.c
 --- a/mm/vmscan.c
 +++ b/mm/vmscan.c
-@@ -157,6 +157,13 @@
+@@ -157,6 +157,14 @@
  	/* The highest zone to isolate folios for reclaim from */
  	s8 reclaim_idx;
  
@@ -241,12 +241,13 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
 +	unsigned int anon_below_min:1;
 +	unsigned int clean_below_low:1;
 +	unsigned int clean_below_min:1;
++	unsigned int workingset_prepared:1;
 +#endif
 +
  	/* This context's GFP mask */
  	gfp_t gfp_mask;
  
-@@ -194,6 +201,15 @@
+@@ -194,6 +202,15 @@
  #else
  #define prefetchw_prev_lru_folio(_folio, _base, _field) do { } while (0)
  #endif
@@ -262,7 +263,7 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
  
  /*
   * From 0 .. MAX_SWAPPINESS.  Higher means more swappy.
-@@ -1806,6 +1822,10 @@
+@@ -1806,6 +1823,10 @@
  		/* folio_update_gen() tried to promote this page? */
  		if (lru_gen_enabled() && !ignore_references &&
  		    folio_mapped(folio) && folio_test_referenced(folio))
@@ -273,7 +274,7 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
  			goto keep_locked;
  
  		/*
-@@ -3212,6 +3232,15 @@
+@@ -3212,6 +3233,15 @@
  	trace_android_rvh_set_balance_anon_file_reclaim(&balance_anon_file_reclaim);
  
  	/*
@@ -289,7 +290,7 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
  	 * If there is enough inactive page cache, we do not reclaim
  	 * anything from the anonymous working right now. But when balancing
  	 * anon and page cache files for reclaim, allow swapping of anon pages
-@@ -3358,6 +3387,14 @@
+@@ -3358,6 +3388,14 @@
  			BUG();
  		}
  
@@ -304,7 +305,7 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
  		nr[lru] = scan;
  	}
  }
-@@ -3375,6 +3412,98 @@
+@@ -3375,6 +3413,102 @@
  
  	/* Also valuable if anon pages can be demoted: */
  	return can_demote(pgdat->node_id, sc);
@@ -326,6 +327,10 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
 +{
 +	unsigned long node_mem_total;
 +	u8 anon_min, clean_low, clean_min;
++
++	if (likely(sc->workingset_prepared))
++		return;
++	sc->workingset_prepared = 1;
 +
 +	if (!READ_ONCE(sysctl_workingset_protection)) {
 +		sc->anon_below_min = 0;
@@ -403,7 +408,7 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
  }
  
  #ifdef CONFIG_LRU_GEN
-@@ -5306,6 +5433,12 @@
+@@ -5306,6 +5438,12 @@
  	 */
  	if (!swappiness)
  		type = LRU_GEN_FILE;
@@ -416,7 +421,7 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
  	else if (min_seq[LRU_GEN_ANON] < min_seq[LRU_GEN_FILE])
  		type = LRU_GEN_ANON;
  	else if (swappiness == 1)
-@@ -5610,6 +5743,12 @@
+@@ -5610,6 +5748,12 @@
  	unsigned long reclaimed = sc->nr_reclaimed;
  	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
  	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
@@ -429,11 +434,12 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
  
  	/* lru_gen_age_node() called mem_cgroup_calculate_protection() */
  	if (mem_cgroup_below_min(NULL, memcg))
-@@ -6757,6 +6896,8 @@
+@@ -6757,6 +6901,9 @@
  	nr_scanned = sc->nr_scanned;
  
  	prepare_scan_count(pgdat, sc);
 +
++	sc->workingset_prepared = 0;
 +	prepare_workingset_protection(pgdat, sc);
  
  	shrink_node_memcgs(pgdat, sc);
