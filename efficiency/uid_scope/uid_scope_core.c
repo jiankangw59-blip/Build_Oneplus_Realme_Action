@@ -37,6 +37,7 @@
 #include <linux/dcache.h>
 #include <linux/errno.h>
 #include <linux/fs.h>
+#include <linux/init_task.h>
 #include <linux/jump_label.h>
 #include <linux/kernel.h>
 #include <linux/limits.h>
@@ -617,6 +618,7 @@ static long uid_scope_cmd_set_table(const void __user *user_ptr)
 
 static void uid_scope_vfs_resolve_dirs_and_counts(struct uid_scope_vfs_snapshot *snap)
 {
+	struct cred *kcred;
 	const struct cred *old_cred;
 	char *pathbuf;
 	u8 *exists_mask = NULL;
@@ -626,6 +628,12 @@ static void uid_scope_vfs_resolve_dirs_and_counts(struct uid_scope_vfs_snapshot 
 	if (!pathbuf)
 		return;
 
+	kcred = prepare_kernel_cred(&init_task);
+	if (!kcred) {
+		kfree(pathbuf);
+		return;
+	}
+
 	if (snap->user_count > 0U && snap->pkg_count > 0U)
 		exists_mask = kvzalloc((size_t)snap->user_count * snap->pkg_count,
 				       GFP_KERNEL);
@@ -633,10 +641,10 @@ static void uid_scope_vfs_resolve_dirs_and_counts(struct uid_scope_vfs_snapshot 
 	/*
 	 * system_server (AID_SYSTEM) lacks DAC/SELinux traverse rights on
 	 * /storage (everybody) and /data/media, so resolve watched directory
-	 * inodes and existing external subdir counts under init_cred once per
+	 * inodes and existing external subdir counts under kernel cred once per
 	 * publish.
 	 */
-	old_cred = override_creds(&init_cred);
+	old_cred = override_creds(kcred);
 
 	snap->data_app_valid = uid_scope_resolve_dir("/data/app",
 						     &snap->data_app_dev,
@@ -681,6 +689,7 @@ static void uid_scope_vfs_resolve_dirs_and_counts(struct uid_scope_vfs_snapshot 
 	}
 
 	revert_creds(old_cred);
+	put_cred(kcred);
 	kfree(pathbuf);
 
 	if (!exists_mask)
