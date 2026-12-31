@@ -329,7 +329,7 @@ class UidScopeInstallTest(unittest.TestCase):
             )
             self.assertEqual(stat_text.count("uid_scope_adjust_getattr(path, stat);"), 1)
             self.assertEqual(namei_text.count("uid_scope_should_hide_child("), 4)
-            self.assertEqual(readdir_text.count("struct inode *uid_scope_dir;"), 5)
+            self.assertEqual(readdir_text.count("struct dentry *uid_scope_dir;"), 5)
             self.assertEqual(readdir_text.count("uid_scope_is_watched_dir("), 5)
             self.assertEqual(readdir_text.count("uid_scope_should_hide_name("), 5)
             self.assertIn("obj-y += uid_scope_core.o", kbuild_text)

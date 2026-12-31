@@ -66,7 +66,7 @@ NAMEI_LOOKUP_ONE_SEAM = (
     "\t/* Don't create child dentry for a dead directory. */\n"
 )
 NAMEI_LOOKUP_ONE_HOOK = (
-    "\tif (uid_scope_should_hide_child(dir, name)) {\n"
+    "\tif (uid_scope_should_hide_child(base, name)) {\n"
     "\t\tif (dentry && !IS_ERR(dentry))\n"
     "\t\t\tdput(dentry);\n"
     "\t\treturn ERR_PTR((flags & (LOOKUP_CREATE | LOOKUP_RENAME_TARGET)) ? -EACCES : -ENOENT);\n"
@@ -80,7 +80,7 @@ NAMEI_LOOKUP_FAST_SEAM = (
     "\t\tdentry = __d_lookup_rcu(parent, &nd->last, &nd->next_seq);\n"
 )
 NAMEI_LOOKUP_FAST_HOOK = (
-    "\tif (uid_scope_should_hide_child(nd->inode, &nd->last))\n"
+    "\tif (uid_scope_should_hide_child(parent, &nd->last))\n"
     "\t\treturn ERR_PTR(-ENOENT);\n"
     "\tif (nd->flags & LOOKUP_RCU) {\n"
     "\t\tdentry = __d_lookup_rcu(parent, &nd->last, &nd->next_seq);\n"
@@ -94,7 +94,7 @@ NAMEI_LOOKUP_SLOW_HOOK = (
     "\t/* Don't go there if it's already dead */\n"
     "\tif (unlikely(IS_DEADDIR(inode)))\n"
     "\t\treturn ERR_PTR(-ENOENT);\n"
-    "\tif (uid_scope_should_hide_child(inode, name))\n"
+    "\tif (uid_scope_should_hide_child(dir, name))\n"
     "\t\treturn ERR_PTR(-ENOENT);\n"
 )
 NAMEI_LOOKUP_OPEN_SEAM = (
@@ -104,7 +104,7 @@ NAMEI_LOOKUP_OPEN_SEAM = (
 NAMEI_LOOKUP_OPEN_HOOK = (
     "\tif (unlikely(IS_DEADDIR(dir_inode)))\n"
     "\t\treturn ERR_PTR(-ENOENT);\n"
-    "\tif (uid_scope_should_hide_child(dir_inode, &nd->last))\n"
+    "\tif (uid_scope_should_hide_child(dir, &nd->last))\n"
     "\t\treturn ERR_PTR((open_flag & O_CREAT) ? -EACCES : -ENOENT);\n"
 )
 
@@ -113,11 +113,11 @@ READDIR_INCLUDE_ANCHOR = "#include <asm/unaligned.h>\n"
 READDIR_CTX_SEAM = "\tstruct dir_context ctx;\n"
 READDIR_CTX_HOOK = (
     "\tstruct dir_context ctx;\n"
-    "\tstruct inode *uid_scope_dir;\n"
+    "\tstruct dentry *uid_scope_dir;\n"
 )
 READDIR_ITER_SEAM = "\terror = iterate_dir(f.file, &buf.ctx);\n"
 READDIR_ITER_HOOK = (
-    "\tbuf.uid_scope_dir = uid_scope_is_watched_dir(f.file->f_inode) ? f.file->f_inode : NULL;\n"
+    "\tbuf.uid_scope_dir = uid_scope_is_watched_dir(f.file->f_path.dentry) ? f.file->f_path.dentry : NULL;\n"
     "\terror = iterate_dir(f.file, &buf.ctx);\n"
 )
 READDIR_FILLDIR_SEAM = "\tdirent = buf->current_dir;\n"
