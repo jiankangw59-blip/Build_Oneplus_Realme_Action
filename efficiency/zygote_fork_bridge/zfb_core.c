@@ -252,11 +252,7 @@ static inline bool zfb_vma_can_coalesce_pair(struct vm_area_struct *prev,
 
 static inline unsigned long zfb_vma_visible_end(struct vm_area_struct *vma)
 {
-#ifdef VMA_PAD_START
-	return VMA_PAD_START(vma);
-#else
 	return vma->vm_end;
-#endif
 }
 
 static inline struct zfb_mm_cloak *zfb_cloak_find_rcu(struct mm_struct *mm)
