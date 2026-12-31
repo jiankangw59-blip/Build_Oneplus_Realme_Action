@@ -25,13 +25,13 @@
     },
     "patches/kcompressd-6.6.89.patch": {
       "file": "patches/kcompressd-6.6.118.patch",
-      "sha256": "a51fe47f5e15dfa75ffdad2a22a509716f61791f787310b204c5a9bd8ee39405",
-      "adaptation": "Event-driven in-batch pipelined kcompressd with batch-end join, 8-page adaptive threshold, 0->1 wakeup coalescing, process-context lock, TASK_IDLE worker, and zero pg_data_t KMI touch."
+      "sha256": "cc74c9399bc8b2a152c913005f656520ef21a20ae5021ff11430cbc5557de8cf",
+      "adaptation": "Event-driven in-batch pipelined kcompressd with batch-end join, 8-page adaptive threshold, 0->1 wakeup coalescing, process-context lock, nice 0 + TASK_IDLE worker, and zero pg_data_t KMI touch."
     },
     "patches/le9uo-6.6.89.patch": {
       "file": "patches/le9uo-6.6.118.patch",
-      "sha256": "1eb6f106bb0e48edfa48e23a65f3b91cdc2aa78f60722d406e9a913af2235699",
-      "adaptation": "Preserve proactive_swappiness and all OEM fields; use only the 6.6.118 padding byte after reclaim_idx."
+      "sha256": "92a4fdbe7b6ea4ca52a996f6af8825135906ed5ffb6502844247502418f9ccfe",
+      "adaptation": "Preserve proactive_swappiness and all OEM fields; use only the 6.6.118 padding byte after reclaim_idx, computing workingset thresholds once per reclaim pass."
     },
     "patches/cpuidle-refinement-6.6.89.patch": {
       "file": "patches/cpuidle-refinement-6.6.118.patch",

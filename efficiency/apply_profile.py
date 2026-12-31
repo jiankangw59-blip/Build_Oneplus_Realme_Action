@@ -195,7 +195,7 @@ def verify(kernel, report, profile="baseline"):
         if "# CONFIG_ZSWAP is not set" not in actual:
             missing.append("Kcompressd 6.6 native route requires CONFIG_ZSWAP=n")
         page_io = (kernel / "mm/page_io.c").read_text(encoding="utf-8")
-        for marker in ["set_user_nice(current, 5)", "if (cpu < 6)", "READ_ONCE(vm_kcompressd)"]:
+        for marker in ["set_user_nice(current, 0)", "if (cpu < 6)", "READ_ONCE(vm_kcompressd)"]:
             if marker not in page_io:
                 missing.append("Kcompressd runtime policy: " + marker)
     if profile in CRYSTAL_PROFILES:

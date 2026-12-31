@@ -133,18 +133,17 @@ static void zram_prefetch_note_fault(struct zram *zram, u32 index, u64 memcg_id)
 
 static void zram_set_prefetched(struct zram *zram, u32 index)
 {
-	u32 now = (u32)jiffies;
-
-	zram->table[index].prefetch_jiffies = now ? now : 1U;
+	zram->table[index].prefetch_jiffies = jiffies;
 	zram_set_flag(zram, index, ZRAM_PREFETCHED);
 }
 
 static bool zram_prefetch_expired(struct zram *zram, u32 index)
 {
-	u32 start = zram->table[index].prefetch_jiffies;
-	u32 ttl = (u32)msecs_to_jiffies(READ_ONCE(zram->prefetch_ttl_ms));
+	unsigned long start = zram->table[index].prefetch_jiffies;
 
-	return !start || (s32)((u32)jiffies - (start + ttl)) > 0;
+	return !start || time_after(jiffies,
+				    start + msecs_to_jiffies(
+					    READ_ONCE(zram->prefetch_ttl_ms)));
 }
 
 static bool zram_consume_prefetched(struct zram *zram, u32 index)
@@ -496,34 +495,20 @@ zram_memcg_stats_find_locked(struct zram *zram, u64 cgroup_id)
 	return NULL;
 }
 
-struct zram_memcg_stats_entry *
-zram_memcg_stats_find_rcu(struct zram *zram, u64 cgroup_id)
-{
-	struct zram_memcg_stats_entry *entry;
-
-	hash_for_each_possible_rcu(zram->memcg_stats_table, entry, node, cgroup_id) {
-		if (entry->cgroup_id == cgroup_id)
-			return entry;
-	}
-
-	return NULL;
-}
-
 static bool zram_memcg_stats_ensure(struct zram *zram,
 				    u64 cgroup_id, gfp_t gfp)
 {
 	struct zram_memcg_stats_entry *entry;
 	struct zram_memcg_stats_entry *new_entry;
 	unsigned long flags;
-	bool found;
 
 	if (!cgroup_id)
 		return true;
 
-	rcu_read_lock();
-	found = zram_memcg_stats_find_rcu(zram, cgroup_id) != NULL;
-	rcu_read_unlock();
-	if (likely(found))
+	spin_lock_irqsave(&zram->memcg_stats_lock, flags);
+	entry = zram_memcg_stats_find_locked(zram, cgroup_id);
+	spin_unlock_irqrestore(&zram->memcg_stats_lock, flags);
+	if (entry)
 		return true;
 
 	new_entry = kzalloc(sizeof(*new_entry), gfp);
@@ -538,7 +523,7 @@ static bool zram_memcg_stats_ensure(struct zram *zram,
 		kfree(new_entry);
 		return true;
 	}
-	hash_add_rcu(zram->memcg_stats_table, &new_entry->node, cgroup_id);
+	hash_add(zram->memcg_stats_table, &new_entry->node, cgroup_id);
 	spin_unlock_irqrestore(&zram->memcg_stats_lock, flags);
 
 	return true;
@@ -546,7 +531,7 @@ static bool zram_memcg_stats_ensure(struct zram *zram,
 
 void zram_memcg_stats_update(atomic64_t *counter, u64 value, bool add)
 {
-	s64 cur, next;
+	s64 cur;
 
 	if (!value)
 		return;
@@ -556,9 +541,7 @@ void zram_memcg_stats_update(atomic64_t *counter, u64 value, bool add)
 	}
 
 	cur = atomic64_read(counter);
-	do {
-		next = cur > (s64)value ? cur - (s64)value : 0;
-	} while (!atomic64_try_cmpxchg(counter, &cur, next));
+	atomic64_set(counter, cur > value ? cur - value : 0);
 }
 
 static void zram_memcg_account_snapshot(struct zram *zram,
@@ -587,15 +570,16 @@ static void zram_memcg_stats_apply(struct zram *zram,
 				   const struct zram_memcg_account *account, bool add)
 {
 	struct zram_memcg_stats_entry *entry;
+	unsigned long flags;
 	u64 zram_compressed_size = 0;
 
 	if (!account || !account->allocated || !account->cgroup_id)
 		return;
 
-	rcu_read_lock();
-	entry = zram_memcg_stats_find_rcu(zram, account->cgroup_id);
+	spin_lock_irqsave(&zram->memcg_stats_lock, flags);
+	entry = zram_memcg_stats_find_locked(zram, account->cgroup_id);
 	if (!entry) {
-		rcu_read_unlock();
+		spin_unlock_irqrestore(&zram->memcg_stats_lock, flags);
 		return;
 	}
 
@@ -619,7 +603,7 @@ static void zram_memcg_stats_apply(struct zram *zram,
 		zram_memcg_stats_update(&entry->same_pages, 1, add);
 	if (account->huge)
 		zram_memcg_stats_update(&entry->huge_pages, 1, add);
-	rcu_read_unlock();
+	spin_unlock_irqrestore(&zram->memcg_stats_lock, flags);
 }
 
 void zram_memcg_stats_add_current(struct zram *zram, u32 index)
@@ -649,8 +633,8 @@ static void zram_memcg_stats_clear_all(struct zram *zram)
 
 	spin_lock_irqsave(&zram->memcg_stats_lock, flags);
 	hash_for_each_safe(zram->memcg_stats_table, bucket, tmp, entry, node) {
-		hash_del_rcu(&entry->node);
-		kfree_rcu(entry, rcu);
+		hash_del(&entry->node);
+		kfree(entry);
 	}
 	spin_unlock_irqrestore(&zram->memcg_stats_lock, flags);
 }
@@ -729,11 +713,7 @@ static void zram_accessed(struct zram *zram, u32 index)
 {
 	zram_clear_flag(zram, index, ZRAM_IDLE);
 #ifdef CONFIG_CRYSTAL_HYBRIDSWAP_ZRAM_TRACK_ENTRY_ACTIME
-	{
-		u32 sec = (u32)ktime_get_boottime_seconds();
-
-		zram->table[index].ac_time_sec = sec ? sec : 1U;
-	}
+	zram->table[index].ac_time = ktime_get_boottime();
 #endif
 }
 
@@ -914,8 +894,7 @@ static void mark_idle(struct zram *zram, ktime_t cutoff)
 
 #ifdef CONFIG_CRYSTAL_HYBRIDSWAP_ZRAM_TRACK_ENTRY_ACTIME
 		is_idle = !cutoff ||
-			zram->table[index].ac_time_sec <
-			(u32)ktime_to_timespec64(cutoff).tv_sec;
+			ktime_after(cutoff, zram->table[index].ac_time);
 #endif
 		if (is_idle)
 			zram_set_flag(zram, index, ZRAM_IDLE);
@@ -1572,7 +1551,7 @@ static bool zram_auto_writeback_page_cold(struct zram *zram, u32 index,
 		return true;
 
 #ifdef CONFIG_CRYSTAL_HYBRIDSWAP_ZRAM_TRACK_ENTRY_ACTIME
-	u32 ac_sec, now_sec;
+	ktime_t ac_time;
 	s64 age_ms;
 
 	if (zram_test_flag(zram, index, ZRAM_IDLE)) {
@@ -1580,19 +1559,17 @@ static bool zram_auto_writeback_page_cold(struct zram *zram, u32 index,
 		return true;
 	}
 
-	ac_sec = zram->table[index].ac_time_sec;
-	if (!ac_sec) {
+	ac_time = zram->table[index].ac_time;
+	if (!ac_time) {
 		atomic64_inc(&zram->stats.auto_wb_unknown_age_skipped);
 		return false;
 	}
 
-	now_sec = (u32)ktime_to_timespec64(now).tv_sec;
-	if (now_sec < ac_sec) {
+	age_ms = ktime_ms_delta(now, ac_time);
+	if (age_ms < 0) {
 		atomic64_inc(&zram->stats.auto_wb_unknown_age_skipped);
 		return false;
 	}
-
-	age_ms = (s64)(now_sec - ac_sec) * MSEC_PER_SEC;
 
 	zram_record_auto_wb_age(zram, age_ms);
 	if (age_ms < ZRAM_AUTO_WB_COLD_AGE_MS)
@@ -2656,6 +2633,7 @@ int crystal_hybridswap_zram_memcg_stats(struct device *dev, u64 cgroup_id,
 {
 	struct zram_memcg_stats_entry *entry;
 	struct zram *zram;
+	unsigned long flags;
 
 	if (!dev || !stats || !cgroup_id)
 		return -EINVAL;
@@ -2668,8 +2646,8 @@ int crystal_hybridswap_zram_memcg_stats(struct device *dev, u64 cgroup_id,
 		return -ENODEV;
 	}
 
-	rcu_read_lock();
-	entry = zram_memcg_stats_find_rcu(zram, cgroup_id);
+	spin_lock_irqsave(&zram->memcg_stats_lock, flags);
+	entry = zram_memcg_stats_find_locked(zram, cgroup_id);
 	if (entry) {
 		stats->resident_pages = atomic64_read(&entry->resident_pages);
 		stats->writeback_pages = atomic64_read(&entry->writeback_pages);
@@ -2683,7 +2661,7 @@ int crystal_hybridswap_zram_memcg_stats(struct device *dev, u64 cgroup_id,
 		stats->writeback_original_size =
 			atomic64_read(&entry->writeback_original_size);
 	}
-	rcu_read_unlock();
+	spin_unlock_irqrestore(&zram->memcg_stats_lock, flags);
 	up_read(&zram->init_lock);
 
 	stats->matched_pages = stats->resident_pages + stats->writeback_pages;
@@ -2950,8 +2928,7 @@ static ssize_t read_block_state(struct file *file, char __user *buf,
 		if (!zram_allocated(zram, index))
 			goto next;
 
-		ts.tv_sec = zram->table[index].ac_time_sec;
-		ts.tv_nsec = 0;
+		ts = ktime_to_timespec64(zram->table[index].ac_time);
 		copied = scnprintf(kbuf + written, out_size - written,
 			"%12lu %12lld.%06lu %c%c%c%c%c%c\n",
 			index, (s64)ts.tv_sec,
@@ -3636,7 +3613,7 @@ static void zram_free_page(struct zram *zram, size_t index,
 	sddc_kind = crystal_sddc_slot_free_locked(zram, index, reason);
 	zram->table[index].memcg_id = 0;
 #ifdef CONFIG_CRYSTAL_HYBRIDSWAP_ZRAM_TRACK_ENTRY_ACTIME
-	zram->table[index].ac_time_sec = 0;
+	zram->table[index].ac_time = 0;
 #endif
 	if (zram_test_flag(zram, index, ZRAM_IDLE))
 		zram_clear_flag(zram, index, ZRAM_IDLE);
@@ -3807,16 +3784,9 @@ retry:
 			ret = crystal_sddc_read_page_locked(zram, page, index);
 			if (ret == -EAGAIN)
 				goto retry;
-			if (!ret) {
-				zram_slot_lock(zram, index);
-				zram_accessed(zram, index);
-				zram_slot_unlock(zram, index);
-			}
 		} else {
 			/* Ordinary zspool reads retain the slot lock. */
 			ret = zram_read_from_zspool(zram, page, index);
-			if (!ret)
-				zram_accessed(zram, index);
 			zram_slot_unlock(zram, index);
 		}
 	} else {
@@ -3870,8 +3840,6 @@ retry:
 		if (native_sddc &&
 		    !zram_wb_snapshot_matches(zram, index, &wb_snapshot))
 			retry_read = true;
-		if (!ret && !retry_read)
-			zram_accessed(zram, index);
 		if (zram_test_flag(zram, index, ZRAM_UNDER_WB))
 			zram_clear_flag_wake(zram, index, ZRAM_UNDER_WB);
 		zram_slot_unlock(zram, index);
@@ -4179,7 +4147,6 @@ retry_lock:
 		goto retry_lock;
 	}
 	zram_commit_prepared_page(zram, index, &prep, memcg_id);
-	zram_accessed(zram, index);
 	crystal_sddc_job_key_locked(zram, index, &sddc_key);
 	zram_slot_unlock(zram, index);
 	crystal_sddc_queue_observation(zram, &sddc_key);
@@ -5357,6 +5324,10 @@ static void zram_bio_read(struct zram *zram, struct bio *bio)
 		}
 		flush_dcache_page(bv.bv_page);
 
+		zram_slot_lock(zram, index);
+		zram_accessed(zram, index);
+		zram_slot_unlock(zram, index);
+
 		bio_advance_iter_single(bio, &iter, bv.bv_len);
 	} while (iter.bi_size);
 
@@ -5395,6 +5366,10 @@ static void zram_bio_write(struct zram *zram, struct bio *bio)
 			bio->bi_status = BLK_STS_IOERR;
 			break;
 		}
+
+		zram_slot_lock(zram, index);
+		zram_accessed(zram, index);
+		zram_slot_unlock(zram, index);
 
 		bio_advance_iter_single(bio, &iter, bv.bv_len);
 	} while (iter.bi_size);

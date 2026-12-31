@@ -1,3 +1,5 @@
+diff --git a/Kconfig b/Kconfig
+index f1d26e7..54388e3 100644
 --- a/Kconfig
 +++ b/Kconfig
 @@ -1,27 +1,10 @@
@@ -32,6 +34,8 @@
 -	  resolve the "rekernel" Generic Netlink family by name.
 +	  Enable the Re:Kernel hooks and Generic Netlink interface.
  endmenu
+diff --git a/Makefile b/Makefile
+index b386ea2..e998d8d 100644
 --- a/Makefile
 +++ b/Makefile
 @@ -1,4 +1,4 @@
@@ -40,6 +44,8 @@
  rekernel-y := rekernel_main.o rekernel_netlink.o rekernel_binder.o rekernel_signal.o rekernel_netfilter.o
  ifdef REKERNEL_VERSION
  ccflags-y += -DREKERNEL_VERSION=\"$(REKERNEL_VERSION)\"
+diff --git a/rekernel_binder.c b/rekernel_binder.c
+index b1ce616..97b40fc 100644
 --- a/rekernel_binder.c
 +++ b/rekernel_binder.c
 @@ -17,9 +17,10 @@
@@ -54,7 +60,7 @@
  #include <linux/pid_namespace.h>
  #include "rekernel_internal.h"
  
-@@ -54,6 +55,47 @@
+@@ -54,6 +55,47 @@ struct binder_cleanup_work {
  #define REKERNEL_TF_UPDATE_TXN 0x40
  #endif
  
@@ -102,7 +108,7 @@
  #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0))
  static void line_binder_alloc_new_buf_locked(void *data, size_t size, size_t *free_async_space, int is_async, bool *should_fail)
  #elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0))
-@@ -91,9 +133,22 @@
+@@ -91,9 +133,22 @@ static void line_binder_alloc_new_buf_locked(void *data, size_t size, struct bin
  			pr_info("[Re-Kernel LKM] Binder Free buffer full! from=%d | target=%d\n", task_uid(current).val, target_uid);
  #endif
  			if (rekernel_netlink_ready()) {
@@ -128,7 +134,53 @@
  			}
  		}
  	}
-@@ -454,6 +509,7 @@
+@@ -102,20 +157,19 @@ static void line_binder_alloc_new_buf_locked(void *data, size_t size, struct bin
+ static void line_binder_reply(void *data, struct binder_proc *target_proc, struct binder_proc *proc,
+ 	struct binder_thread *thread, struct binder_transaction_data *tr)
+ {
+-	if (target_proc
+-		&& (NULL != target_proc->tsk)
+-		&& (NULL != proc->tsk)
+-		&& (task_uid(target_proc->tsk).val <= MAX_SYSTEM_UID)
+-		&& (proc->pid != target_proc->pid)
+-		&& line_is_frozen(target_proc->tsk)) {
++	if (!target_proc || !target_proc->tsk || !proc || !proc->tsk)
++		return;
++	if (proc->pid == target_proc->pid || !line_is_frozen(target_proc->tsk))
++		return;
++	if (!rekernel_netlink_ready())
++		return;
++	if (task_uid(target_proc->tsk).val <= MAX_SYSTEM_UID) {
+ #ifdef DEBUG
+ 		pr_info("[Re-Kernel LKM] Sync Binder Reply! from=%d | target=%d\n", task_uid(proc->tsk).val, task_uid(target_proc->tsk).val);
+ #endif
+-		if (rekernel_netlink_ready()) {
+-			char binder_kmsg[PACKET_SIZE];
+-			int len = scnprintf(binder_kmsg, sizeof(binder_kmsg), "type=Binder,bindertype=reply,oneway=0,from_pid=%d,from=%d,target_pid=%d,target=%d,rpc_name=%s,code=%d;", task_tgid_nr(proc->tsk), task_uid(proc->tsk).val, task_tgid_nr(target_proc->tsk), task_uid(target_proc->tsk).val, "SYNC_BINDER_REPLY", -1);
+-			sendMessage(binder_kmsg, len);
+-		}
++		char binder_kmsg[PACKET_SIZE];
++		int len = scnprintf(binder_kmsg, sizeof(binder_kmsg), "type=Binder,bindertype=reply,oneway=0,from_pid=%d,from=%d,target_pid=%d,target=%d,rpc_name=%s,code=%d;", task_tgid_nr(proc->tsk), task_uid(proc->tsk).val, task_tgid_nr(target_proc->tsk), task_uid(target_proc->tsk).val, "SYNC_BINDER_REPLY", -1);
++		sendMessage(binder_kmsg, len);
+ 	}
+ }
+ 
+@@ -148,9 +202,11 @@ static void line_binder_transaction(void *data, struct binder_proc *target_proc,
+ {
+ 	if (!target_proc || !target_proc->tsk || !proc || !proc->tsk)
+ 		return;
+-	if (task_uid(target_proc->tsk).val < MIN_USERAPP_UID ||
+-	    proc->pid == target_proc->pid ||
+-	    !line_is_frozen(target_proc->tsk))
++	if (proc->pid == target_proc->pid || !line_is_frozen(target_proc->tsk))
++		return;
++	if (!rekernel_netlink_ready())
++		return;
++	if (task_uid(target_proc->tsk).val < MIN_USERAPP_UID)
+ 		return;
+ 
+ 	if (!(tr->flags & TF_ONE_WAY)) { /* sync binder */
+@@ -454,6 +510,7 @@ void unregister_binder(void)
  	unregister_trace_android_vh_binder_alloc_new_buf_locked(line_binder_alloc_new_buf_locked, NULL);
  	unregister_trace_android_vh_binder_reply(line_binder_reply, NULL);
  	unregister_trace_android_vh_binder_trans(line_binder_transaction, NULL);
@@ -136,7 +188,7 @@
  }
  
  #ifdef CLEAN_UP_ASYNC_BINDER
-@@ -504,7 +560,7 @@
+@@ -504,7 +561,7 @@ int __nocfi register_binder_cleanup(void) {
  		return -ENOENT;
  	}
  
@@ -145,15 +197,17 @@
  	if (!binder_cleanup_wq)
  		return -ENOMEM;
  
+diff --git a/rekernel_main.c b/rekernel_main.c
+index 19a43ed..82e1634 100644
 --- a/rekernel_main.c
 +++ b/rekernel_main.c
 @@ -12,15 +12,17 @@
  
  static int __init start_rekernel(void)
  {
-+#ifdef DEBUG
- 	pr_info("Thank you for choosing Re:Kernel!\n");
--#ifdef DEBUG
+-	pr_info("Thank you for choosing Re:Kernel!\n");
+ #ifdef DEBUG
++	pr_info("Thank you for choosing Re:Kernel!\n");
  	pr_info("Debug mode is enabled!\n");
  #endif
  
@@ -166,7 +220,7 @@
  
  	if (register_binder() != LINE_SUCCESS) {
  		pr_err("%s: Failed to hook binder!\n", __func__);
-@@ -44,7 +46,9 @@
+@@ -44,7 +46,9 @@ static int __init start_rekernel(void)
  	}
  #endif
  
@@ -176,7 +230,7 @@
  	return LINE_SUCCESS;
  
  #ifdef CLEAN_UP_ASYNC_BINDER
-@@ -62,7 +66,9 @@
+@@ -62,7 +66,9 @@ stop_netlink:
  
  static void __exit exit_rekernel(void)
  {
@@ -186,7 +240,7 @@
  #ifdef CLEAN_UP_ASYNC_BINDER
  	unregister_binder_cleanup();
  #endif
-@@ -72,7 +78,7 @@
+@@ -72,7 +78,7 @@ static void __exit exit_rekernel(void)
  	rekernel_netlink_stop();
  }
  
@@ -195,9 +249,78 @@
  module_exit(exit_rekernel);
  
  MODULE_LICENSE("GPL");
+diff --git a/rekernel_netfilter.c b/rekernel_netfilter.c
+index 616c32c..06f9cb5 100644
+--- a/rekernel_netfilter.c
++++ b/rekernel_netfilter.c
+@@ -11,6 +11,7 @@
+ #include <linux/netfilter_ipv4.h>
+ #include <linux/netfilter_ipv6.h>
+ #include <linux/hashtable.h>
++#include <linux/jiffies.h>
+ #include <linux/jump_label.h>
+ #include <linux/slab.h>
+ #include <linux/mutex.h>
+@@ -28,12 +29,33 @@
+ static DEFINE_HASHTABLE(rekernel_net_uid_map, REKERNEL_NET_UID_HASH_BITS);
+ struct uid_info {
+ 	uid_t uid;
++	unsigned long last_notify_jiffies;
+ 	struct hlist_node hnode;
+ 	struct rcu_head rcu;
+ };
+ 
+ static DEFINE_MUTEX(rekernel_net_uid_mutex);
+ 
++#define REKERNEL_NET_NOTIFY_COOLDOWN msecs_to_jiffies(200)
++
++static bool net_uid_monitored_and_allow(uid_t uid)
++{
++	struct uid_info *entry;
++
++	hash_for_each_possible_rcu(rekernel_net_uid_map, entry, hnode, uid) {
++		if (entry->uid == uid) {
++			unsigned long now = jiffies;
++			unsigned long prev = READ_ONCE(entry->last_notify_jiffies);
++
++			if (prev && time_before(now, prev + REKERNEL_NET_NOTIFY_COOLDOWN))
++				return false;
++			WRITE_ONCE(entry->last_notify_jiffies, now ? now : 1);
++			return true;
++		}
++	}
++	return false;
++}
++
+ static bool net_uid_monitored(uid_t uid)
+ {
+ 	struct uid_info *entry;
+@@ -57,6 +79,7 @@ void net_uid_add(uid_t uid)
+ 		struct uid_info *entry = kmalloc(sizeof(*entry), GFP_KERNEL);
+ 		if (entry) {
+ 			entry->uid = uid;
++			entry->last_notify_jiffies = 0;
+ 			hash_add_rcu(rekernel_net_uid_map, &entry->hnode, uid);
+ 			if (rekernel_net_uid_count++ == 0)
+ 				static_branch_enable(&rekernel_net_active);
+@@ -180,6 +203,12 @@ static unsigned int rekernel_pkg_ipv4_ipv6_in(void *priv, struct sk_buff *socket
+   if (data_len <= 0 && !th->syn && !th->fin && !th->rst)
+    return NF_ACCEPT;
+ 
++  rcu_read_lock();
++  monitored = net_uid_monitored_and_allow(uid);
++  rcu_read_unlock();
++  if (!monitored)
++   return NF_ACCEPT;
++
+ #ifdef DEBUG
+   pr_info("[Re-Kernel LKM] Receive net data! target=%d\n", uid);
+ #endif
+diff --git a/rekernel_netlink.c b/rekernel_netlink.c
+index fd19e59..90d2a49 100644
 --- a/rekernel_netlink.c
 +++ b/rekernel_netlink.c
-@@ -121,8 +121,9 @@
+@@ -121,8 +121,9 @@ static const struct genl_ops rekernel_genl_ops[] = {
  		.doit  = rekernel_genl_del_monitor_net,
  	},
  	{
@@ -209,7 +332,7 @@
  	},
  };
  
-@@ -349,8 +350,10 @@
+@@ -349,8 +350,10 @@ int rekernel_netlink_start(void)
  		}
  	}
  #else
@@ -220,7 +343,7 @@
  
  	if (genl_register_family(&rekernel_genl_family) != 0) {
  		pr_err("Failed to register Re:Kernel genl family!\n");
-@@ -358,7 +361,9 @@
+@@ -358,7 +361,9 @@ int rekernel_netlink_start(void)
  	}
  	rekernel_genl_registered = true;
  
@@ -230,9 +353,11 @@
  #endif
  
  	return LINE_SUCCESS;
+diff --git a/rekernel_signal.c b/rekernel_signal.c
+index 1124af6..6d051fe 100644
 --- a/rekernel_signal.c
 +++ b/rekernel_signal.c
-@@ -82,7 +82,7 @@
+@@ -82,7 +82,7 @@ static void line_signal(void *data, int sig, struct task_struct *killer, struct
  			ev->dst_uid = task_uid(dst).val;
  			rekernel_sig_head++;
  			spin_unlock_irqrestore(&rekernel_sig_lock, flags);

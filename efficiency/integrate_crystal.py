@@ -101,6 +101,31 @@ ZMS_OPT_SOURCES = {
                                       "5ce422a46936271819dfe169f9fdaae6e2cde5f63c8398512ad4310586ea3984"),
 }
 
+WAVE5_HOTPATH_PATCH = "crystal-wave5-hotpath.patch"
+WAVE5_HOTPATH_PATCH_SHA256 = "78332c0d9dba16f39b8179ed56e35487be0fb0d6adc47b46840ca1afb6f6fec8"
+WAVE5_HOTPATH_SOURCES = {
+    DRIVER + "/sddc/crystal_sddc.c": (ZMS_OPT_SOURCES[DRIVER + "/sddc/crystal_sddc.c"][1],
+                                      "32edecc024fe9da6460093fa24a47bec6e58be51f9760866f05875dc028f9bcf"),
+    DRIVER + "/zram_drv.c": (ZMS_OPT_SOURCES[DRIVER + "/zram_drv.c"][1],
+                             "30562d7dce38113a73522a2db07b4ed45d028488a4f61948ff9865f1feb51795"),
+    DRIVER + "/zram_drv.h": ("917572158f712a1a7c09e756e086fd18137f273429c51f7296209e6d86f0e9db",
+                             "3687f3d0b645a3156438b2a9ec84b51a746ae3c662b11df57774a247461cc64b"),
+}
+
+
+def wave5_hotpath_patch_policy():
+    raw = (HERE / WAVE5_HOTPATH_PATCH).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != WAVE5_HOTPATH_PATCH_SHA256:
+        raise RuntimeError("Crystal Wave 5 hotpath overlay patch digest differs")
+    text = raw.decode("utf-8")
+    old = re.findall(r"^--- a/(.+)$", text, re.M)
+    new = re.findall(r"^\+\+\+ b/(.+)$", text, re.M)
+    if old != list(WAVE5_HOTPATH_SOURCES) or new != old:
+        raise RuntimeError("Crystal Wave 5 hotpath overlay patch destinations differ")
+    return {"patch_file": WAVE5_HOTPATH_PATCH, "patch_sha256": WAVE5_HOTPATH_PATCH_SHA256, "fuzz": 0,
+            "files": {name: {"before_sha256": before, "patched_sha256": after}
+                      for name, (before, after) in WAVE5_HOTPATH_SOURCES.items()}}
+
 
 def zms_opt_patch_policy():
     raw = (HERE / ZMS_OPT_PATCH).read_bytes()
@@ -295,8 +320,10 @@ def integrity_installed_hashes(profile):
     stats = stats_patch_policy()
     opt = zms_opt_patch_policy()
     opt_hashes = {name: values["patched_sha256"] for name, values in opt["files"].items()}
+    w5 = wave5_hotpath_patch_policy()
+    w5_hashes = {name: values["patched_sha256"] for name, values in w5["files"].items()}
     return {**{name: values["after_stats_sha256"] for name, values in stats["files"].items()},
-            **hashes, **opt_hashes}
+            **hashes, **opt_hashes, **w5_hashes}
 
 
 def stage2_profiles(profile):
@@ -494,6 +521,17 @@ def integrate(kernel, report, profile="crystal"):
             if hashlib.sha256(raw).hexdigest() != opt_policy["files"][name]["patched_sha256"]:
                 raise RuntimeError("ZMS optimization result differs: " + name)
         pending.update(opt_patched)
+
+        w5_policy = wave5_hotpath_patch_policy()
+        w5_sources = {name: pending[name] for name in w5_policy["files"]}
+        for name, raw in w5_sources.items():
+            if hashlib.sha256(raw).hexdigest() != w5_policy["files"][name]["before_sha256"]:
+                raise RuntimeError("Unreviewed Crystal Wave 5 input: " + name)
+        w5_patched = apply_reviewed_overlay(w5_sources, w5_policy, kernel)
+        for name, raw in w5_patched.items():
+            if hashlib.sha256(raw).hexdigest() != w5_policy["files"][name]["patched_sha256"]:
+                raise RuntimeError("Crystal Wave 5 result differs: " + name)
+        pending.update(w5_patched)
 
     # Keep the native comparison and the two explicit SDDC variants distinct,
     # including after a later config merge. No host reconstruction is imported.

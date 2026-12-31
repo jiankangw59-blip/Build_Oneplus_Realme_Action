@@ -102,19 +102,20 @@ static void line_binder_alloc_new_buf_locked(void *data, size_t size, struct bin
 static void line_binder_reply(void *data, struct binder_proc *target_proc, struct binder_proc *proc,
 	struct binder_thread *thread, struct binder_transaction_data *tr)
 {
-	if (!target_proc || !target_proc->tsk || !proc || !proc->tsk)
-		return;
-	if (proc->pid == target_proc->pid || !line_is_frozen(target_proc->tsk))
-		return;
-	if (!rekernel_netlink_ready())
-		return;
-	if (task_uid(target_proc->tsk).val <= MAX_SYSTEM_UID) {
+	if (target_proc
+		&& (NULL != target_proc->tsk)
+		&& (NULL != proc->tsk)
+		&& (task_uid(target_proc->tsk).val <= MAX_SYSTEM_UID)
+		&& (proc->pid != target_proc->pid)
+		&& line_is_frozen(target_proc->tsk)) {
 #ifdef DEBUG
 		pr_info("[Re-Kernel LKM] Sync Binder Reply! from=%d | target=%d\n", task_uid(proc->tsk).val, task_uid(target_proc->tsk).val);
 #endif
-		char binder_kmsg[PACKET_SIZE];
-		int len = scnprintf(binder_kmsg, sizeof(binder_kmsg), "type=Binder,bindertype=reply,oneway=0,from_pid=%d,from=%d,target_pid=%d,target=%d,rpc_name=%s,code=%d;", task_tgid_nr(proc->tsk), task_uid(proc->tsk).val, task_tgid_nr(target_proc->tsk), task_uid(target_proc->tsk).val, "SYNC_BINDER_REPLY", -1);
-		sendMessage(binder_kmsg, len);
+		if (rekernel_netlink_ready()) {
+			char binder_kmsg[PACKET_SIZE];
+			int len = scnprintf(binder_kmsg, sizeof(binder_kmsg), "type=Binder,bindertype=reply,oneway=0,from_pid=%d,from=%d,target_pid=%d,target=%d,rpc_name=%s,code=%d;", task_tgid_nr(proc->tsk), task_uid(proc->tsk).val, task_tgid_nr(target_proc->tsk), task_uid(target_proc->tsk).val, "SYNC_BINDER_REPLY", -1);
+			sendMessage(binder_kmsg, len);
+		}
 	}
 }
 
@@ -147,11 +148,9 @@ static void line_binder_transaction(void *data, struct binder_proc *target_proc,
 {
 	if (!target_proc || !target_proc->tsk || !proc || !proc->tsk)
 		return;
-	if (proc->pid == target_proc->pid || !line_is_frozen(target_proc->tsk))
-		return;
-	if (!rekernel_netlink_ready())
-		return;
-	if (task_uid(target_proc->tsk).val < MIN_USERAPP_UID)
+	if (task_uid(target_proc->tsk).val < MIN_USERAPP_UID ||
+	    proc->pid == target_proc->pid ||
+	    !line_is_frozen(target_proc->tsk))
 		return;
 
 	if (!(tr->flags & TF_ONE_WAY)) { /* sync binder */

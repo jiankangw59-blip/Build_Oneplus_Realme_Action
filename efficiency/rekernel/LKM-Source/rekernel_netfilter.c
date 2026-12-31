@@ -11,7 +11,6 @@
 #include <linux/netfilter_ipv4.h>
 #include <linux/netfilter_ipv6.h>
 #include <linux/hashtable.h>
-#include <linux/jiffies.h>
 #include <linux/jump_label.h>
 #include <linux/slab.h>
 #include <linux/mutex.h>
@@ -29,32 +28,11 @@
 static DEFINE_HASHTABLE(rekernel_net_uid_map, REKERNEL_NET_UID_HASH_BITS);
 struct uid_info {
 	uid_t uid;
-	unsigned long last_notify_jiffies;
 	struct hlist_node hnode;
 	struct rcu_head rcu;
 };
 
 static DEFINE_MUTEX(rekernel_net_uid_mutex);
-
-#define REKERNEL_NET_NOTIFY_COOLDOWN msecs_to_jiffies(200)
-
-static bool net_uid_monitored_and_allow(uid_t uid)
-{
-	struct uid_info *entry;
-
-	hash_for_each_possible_rcu(rekernel_net_uid_map, entry, hnode, uid) {
-		if (entry->uid == uid) {
-			unsigned long now = jiffies;
-			unsigned long prev = READ_ONCE(entry->last_notify_jiffies);
-
-			if (prev && time_before(now, prev + REKERNEL_NET_NOTIFY_COOLDOWN))
-				return false;
-			WRITE_ONCE(entry->last_notify_jiffies, now ? now : 1);
-			return true;
-		}
-	}
-	return false;
-}
 
 static bool net_uid_monitored(uid_t uid)
 {
@@ -79,7 +57,6 @@ void net_uid_add(uid_t uid)
 		struct uid_info *entry = kmalloc(sizeof(*entry), GFP_KERNEL);
 		if (entry) {
 			entry->uid = uid;
-			entry->last_notify_jiffies = 0;
 			hash_add_rcu(rekernel_net_uid_map, &entry->hnode, uid);
 			if (rekernel_net_uid_count++ == 0)
 				static_branch_enable(&rekernel_net_active);
@@ -201,12 +178,6 @@ static unsigned int rekernel_pkg_ipv4_ipv6_in(void *priv, struct sk_buff *socket
   }
 
   if (data_len <= 0 && !th->syn && !th->fin && !th->rst)
-   return NF_ACCEPT;
-
-  rcu_read_lock();
-  monitored = net_uid_monitored_and_allow(uid);
-  rcu_read_unlock();
-  if (!monitored)
    return NF_ACCEPT;
 
 #ifdef DEBUG

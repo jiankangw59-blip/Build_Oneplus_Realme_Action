@@ -6,11 +6,9 @@
 #include <linux/byteorder/generic.h>
 #include <linux/highmem.h>
 #include <linux/idr.h>
-#include <linux/crc32c.h>
 #include <linux/jhash.h>
 #include <linux/limits.h>
 #include <linux/mm.h>
-#include <linux/rcupdate.h>
 #include <linux/refcount.h>
 #include <linux/slab.h>
 #include <linux/sort.h>
@@ -676,9 +674,6 @@ static bool crystal_sddc_state_install_locked(struct crystal_sddc *sddc,
 	}
 	xa_unlock_irqrestore(&sddc->slot_states, flags);
 
-	if (installed && sddc->zram && sddc->zram->table)
-		sddc->zram->table[index].flags |= BIT(ZRAM_SDDC);
-
 	return installed;
 }
 
@@ -764,11 +759,11 @@ static const char *crystal_sddc_native_wb_disk_name(struct crystal_sddc *sddc)
 
 static u32 crystal_sddc_page_hash(const void *page_data)
 {
-	u32 hash = crc32c(CRYSTAL_SDDC_HASH_SEED ^ PAGE_SIZE,
-			  page_data, PAGE_SIZE);
+	u32 hash = jhash(page_data, PAGE_SIZE,
+			 CRYSTAL_SDDC_HASH_SEED ^ PAGE_SIZE);
 
 	/*
-	 * Reserve zero for "hash not initialised". crc32c may theoretically
+	 * Reserve zero for "hash not initialised". jhash may theoretically
 	 * return zero, so normalise it to keep diagnostic coverage unambiguous.
 	 */
 	return hash ?: 1;
@@ -1836,8 +1831,6 @@ fail_state:
 	if (WARN_ON_ONCE(!crystal_sddc_xa_erase_if(&sddc->slot_states,
 			source->key.index, state)))
 		goto restore_account;
-	if (zram->table)
-		zram->table[source->key.index].flags &= ~BIT(ZRAM_SDDC);
 	*prepared_state = NULL;
 	kfree(state);
 restore_account:
@@ -2436,13 +2429,12 @@ static void crystal_sddc_observe_index(struct crystal_sddc *sddc,
 	zs_unmap_object(zram->mem_pool, key.handle);
 	crystal_sddc_slot_unlock(zram, index);
 
-	exact_hash = crc32c(CRYSTAL_SDDC_HASH_SEED ^ key.size,
-			    payload, key.size);
-	head_hash = crc32c(CRYSTAL_SDDC_HASH_SEED,
-			   payload, CRYSTAL_SDDC_SAMPLE_SIZE);
-	tail_hash = crc32c(CRYSTAL_SDDC_HASH_SEED,
-			   payload + key.size - CRYSTAL_SDDC_SAMPLE_SIZE,
-			   CRYSTAL_SDDC_SAMPLE_SIZE);
+	exact_hash = jhash(payload, key.size,
+			CRYSTAL_SDDC_HASH_SEED ^ key.size);
+	head_hash = jhash(payload, CRYSTAL_SDDC_SAMPLE_SIZE,
+			CRYSTAL_SDDC_HASH_SEED);
+	tail_hash = jhash(payload + key.size - CRYSTAL_SDDC_SAMPLE_SIZE,
+			CRYSTAL_SDDC_SAMPLE_SIZE, CRYSTAL_SDDC_HASH_SEED);
 	converted = crystal_sddc_try_convert(sddc, &key, payload, exact_hash,
 			head_hash, tail_hash, workspace);
 
@@ -2702,8 +2694,6 @@ static void crystal_sddc_destroy_metadata(struct crystal_sddc *sddc)
 		if (!state || xa_is_err(state))
 			continue;
 		if (xa_erase(&sddc->slot_states, index) == state) {
-			if (sddc->zram && sddc->zram->table && index < sddc->nr_slots)
-				sddc->zram->table[index].flags &= ~BIT(ZRAM_SDDC);
 			crystal_sddc_slot_state_drop_ref(sddc, state);
 			kfree(state);
 		}
@@ -2833,10 +2823,6 @@ enum crystal_sddc_kind crystal_sddc_slot_free_locked(struct zram *zram,
 
 	if (!sddc || index >= sddc->nr_slots)
 		return CRYSTAL_SDDC_NONE;
-	if (zram->table && !(zram->table[index].flags & BIT(ZRAM_SDDC))) {
-		crystal_sddc_mutation_advance_locked(sddc, index);
-		return CRYSTAL_SDDC_NONE;
-	}
 
 	state = crystal_sddc_state_load_raw(sddc, index);
 	if (xa_is_err(state)) {
@@ -2851,8 +2837,6 @@ enum crystal_sddc_kind crystal_sddc_slot_free_locked(struct zram *zram,
 			WARN_ON_ONCE(1);
 		}
 	}
-	if (zram->table)
-		zram->table[index].flags &= ~BIT(ZRAM_SDDC);
 	if (state) {
 		kind = state->kind;
 		accounted_size = state->accounted_size;
@@ -2962,11 +2946,8 @@ bool crystal_sddc_slot_allocated_locked(struct zram *zram, u32 index)
 {
 	struct crystal_sddc *sddc = zram->sddc;
 
-	if (!sddc || index >= sddc->nr_slots)
-		return false;
-	if (zram->table && !(zram->table[index].flags & BIT(ZRAM_SDDC)))
-		return false;
-	return crystal_sddc_state_load_locked(sddc, index) != NULL;
+	return sddc && index < sddc->nr_slots &&
+		crystal_sddc_state_load_locked(sddc, index);
 }
 
 bool crystal_sddc_accounted_size_locked(struct zram *zram, u32 index,
@@ -2976,8 +2957,6 @@ bool crystal_sddc_accounted_size_locked(struct zram *zram, u32 index,
 	struct crystal_sddc_slot_state *state;
 
 	if (!sddc || index >= sddc->nr_slots)
-		return false;
-	if (zram->table && !(zram->table[index].flags & BIT(ZRAM_SDDC)))
 		return false;
 	state = crystal_sddc_state_load_locked(sddc, index);
 	if (!state)
@@ -4273,8 +4252,6 @@ crystal_sddc_test_install_state(struct crystal_sddc_test_ctx *ctx, u32 index,
 		kfree(state);
 		return NULL;
 	}
-	if (ctx->zram.table)
-		ctx->zram.table[index].flags |= BIT(ZRAM_SDDC);
 	return state;
 }
 
@@ -5118,15 +5095,16 @@ void crystal_sddc_zram_ref_account(struct zram *zram, u64 memcg_id,
 		size_t size, bool add)
 {
 	struct zram_memcg_stats_entry *entry;
+	unsigned long flags;
 
 	if (!memcg_id || !size)
 		return;
 
-	rcu_read_lock();
-	entry = zram_memcg_stats_find_rcu(zram, memcg_id);
+	spin_lock_irqsave(&zram->memcg_stats_lock, flags);
+	entry = zram_memcg_stats_find_locked(zram, memcg_id);
 	if (entry)
 		zram_memcg_stats_update(&entry->zram_compressed_size, size, add);
-	rcu_read_unlock();
+	spin_unlock_irqrestore(&zram->memcg_stats_lock, flags);
 }
 
 bool crystal_sddc_zram_memory_limit_ok(struct zram *zram)
