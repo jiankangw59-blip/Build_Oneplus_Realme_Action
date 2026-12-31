@@ -57,13 +57,20 @@ def load_boot_evidence(evidence):
 def prepare(args):
     source, evidence = args.source.resolve(), args.evidence.resolve()
     boot = load_boot_evidence(evidence)
-    commit = (evidence / "bakasu-commit.txt").read_text().strip()
+    evidence_commit = (evidence / "bakasu-commit.txt").read_text().strip()
     actual = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
-    if not re.fullmatch(r"[0-9a-f]{40}", commit) or actual != commit:
+    if not re.fullmatch(r"[0-9a-f]{40}", evidence_commit):
+        raise ValueError("Invalid bakasu-commit.txt in verified boot evidence")
+    expected_uapi = (evidence / "bakasu-uapi-sha256.txt").read_text().strip().split()[0].lower()
+    actual_uapi = sha(source / "uapi/ksu.h")
+    if actual_uapi != expected_uapi:
+        raise ValueError(f"uapi/ksu.h SHA256 mismatch: expected {expected_uapi}, got {actual_uapi}")
+    same_commit = (actual == evidence_commit)
+    if not same_commit and not args.allow_uapi_compatible_upgrade:
         raise ValueError("Manager checkout differs from the verified boot's BakaSU commit")
     overlay = load_module(Path(__file__).with_name("bakasu_main_compat.py"), "bakasu_main_compat")
     overlay_record = overlay.apply(source)
-    if overlay_record != json.loads((evidence / "upstream-main-overlay.json").read_text()):
+    if same_commit and overlay_record != json.loads((evidence / "upstream-main-overlay.json").read_text()):
         raise ValueError("Manager source overlay differs from the verified kernel")
     package = args.package
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", package):
@@ -102,6 +109,7 @@ def prepare(args):
             if sha(path) != expected:
                 raise ValueError(f"Reproduced patch differs from compiled boot: {relative}")
             reproduced[relative] = expected
+    commit = actual
     pair = (evidence / "workflow-commit.txt").read_text().strip()
     if not re.fullmatch(r"[0-9a-f]{40}", pair):
         raise ValueError("Missing source workflow commit")
@@ -193,6 +201,44 @@ def prepare(args):
         manifest_text = manifest_text.replace(target, "", 1)
     write_lf(manifest_path, manifest_text)
     client_sources[manifest_relative] = manifest_path
+    client_fixes = [
+        "idempotent-assets-links-v1",
+        "omit-home-unofficial-notice-v1",
+        "omit-magica-boot-receiver-v1",
+    ]
+    if args.strip_ksu_scheme:
+        mobile_manifest_rel = (
+            "manager/mobile/src/main/AndroidManifest.xml"
+            if (source / "manager/mobile/src/main/AndroidManifest.xml").is_file()
+            else manifest_relative
+        )
+        mobile_manifest_path = source / mobile_manifest_rel
+        mobile_text = mobile_manifest_path.read_text(encoding="utf-8")
+        scheme_blocks = (
+            '            <intent-filter>\n'
+            '                <action android:name="android.intent.action.VIEW" />\n\n'
+            '                <category android:name="android.intent.category.DEFAULT" />\n\n'
+            '                <data\n'
+            '                    android:host="action"\n'
+            '                    android:scheme="ksu" />\n'
+            '            </intent-filter>\n',
+            '            <intent-filter>\n'
+            '                <action android:name="android.intent.action.VIEW" />\n\n'
+            '                <category android:name="android.intent.category.DEFAULT" />\n\n'
+            '                <data\n'
+            '                    android:host="webui"\n'
+            '                    android:scheme="ksu" />\n'
+            '            </intent-filter>\n',
+        )
+        for block in scheme_blocks:
+            if mobile_text.count(block) != 2:
+                raise ValueError(f"Expected 2 ksu:// intent-filter blocks, found {mobile_text.count(block)}")
+            mobile_text = mobile_text.replace(block, "")
+        if 'android:scheme="ksu"' in mobile_text:
+            raise ValueError("Residual ksu:// scheme remained in AndroidManifest.xml")
+        write_lf(mobile_manifest_path, mobile_text)
+        client_sources[mobile_manifest_rel] = mobile_manifest_path
+        client_fixes.append("omit-ksu-scheme-intent-filters-v1")
     if (source / "manager/common/src/main/java/org/bakasu/bakasu/data/settings/SettingsPlatformRepository.kt").is_file():
         settings_repo_relative = "manager/common/src/main/java/org/bakasu/bakasu/data/settings/SettingsPlatformRepository.kt"
         old_auto_jailbreak = (
@@ -242,6 +288,8 @@ def prepare(args):
     write_lf(settings_repo, settings_text.replace(old_auto_jailbreak, new_auto_jailbreak, 1))
     client_sources[settings_repo_relative] = settings_repo
     build_tag = "selinux-" + pair[:7] + "-links1-ui1-nomagica1"
+    if args.strip_ksu_scheme:
+        build_tag += "-noscheme1"
     gradle = source / "manager/build.gradle.kts"
     text = gradle.read_text(encoding="utf-8")
     old = 'extra["managerVersionName"] = getGitDescribe()'
@@ -266,11 +314,7 @@ def prepare(args):
         "build_tag": build_tag,
         "uapi_header_sha256": sha(source / "uapi/ksu.h"),
         "upstream_main_overlay": overlay_record,
-        "client_fixes": [
-            "idempotent-assets-links-v1",
-            "omit-home-unofficial-notice-v1",
-            "omit-magica-boot-receiver-v1",
-        ],
+        "client_fixes": client_fixes,
         "client_source_hashes": {relative: sha(path) for relative, path in client_sources.items()},
         "client_workflow_commit": subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[2], text=True).strip(),
@@ -381,6 +425,8 @@ def main():
     parser.add_argument("--evidence", type=Path)
     parser.add_argument("--kernel-run", type=int)
     parser.add_argument("--package", default="com.resukisu.resukisu")
+    parser.add_argument("--strip-ksu-scheme", action="store_true")
+    parser.add_argument("--allow-uapi-compatible-upgrade", action="store_true")
     parser.add_argument("--zipalign", type=Path)
     parser.add_argument("--apksigner", type=Path)
     parser.add_argument("--keystore", type=Path)

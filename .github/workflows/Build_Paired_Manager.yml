@@ -1,0 +1,175 @@
+name: Build paired BakaSU manager
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: Source repository holding preflash-verification (default current repo)
+        required: false
+      kernel_run:
+        description: Verified kernel run ID (required)
+        required: true
+      kernel_version:
+        description: Kernel version of the paired boot
+        required: true
+        default: '6.6.118'
+      bakasu_commit:
+        description: Optional UAPI-compatible upstream BakaSU commit override (empty uses kernel run commit)
+        required: false
+        default: ''
+      manager_package:
+        description: Application ID for the built manager APK
+        required: true
+        default: com.lumen.pocketmemo
+      manager_name:
+        description: Display app name for the built manager APK
+        required: true
+        default: PocketMemo
+      strip_ksu_scheme:
+        description: Remove exported ksu://action and ksu://webui intent-filters from AndroidManifest
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  manager:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      KERNEL_REPO: ${{ inputs.kernel_repo || github.repository }}
+      KERNEL_RUN: ${{ inputs.kernel_run }}
+      KERNEL_VERSION: ${{ inputs.kernel_version }}
+      BAKASU_COMMIT_OVERRIDE: ${{ inputs.bakasu_commit }}
+      KSU_PACKAGE_NAME: ${{ inputs.manager_package }}
+      KSU_NAME: ${{ inputs.manager_name }}
+      STRIP_KSU_SCHEME: ${{ inputs.strip_ksu_scheme }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Reproduce and prepare paired BakaSU source
+        run: |
+          set -euo pipefail
+          [[ "$KERNEL_VERSION" =~ ^6\.6\.[0-9]+$ ]]
+          [[ "$KERNEL_RUN" =~ ^[0-9]+$ ]]
+          echo "KERNEL_SOURCE_RUN=$KERNEL_RUN" >> "$GITHUB_ENV"
+          gh run download "$KERNEL_RUN" --repo "$KERNEL_REPO" \
+            --name "preflash-verification_$KERNEL_VERSION" --dir evidence
+          commit=$(tr -d '\r\n' < evidence/bakasu-commit.txt)
+          extra_flags=()
+          if [ -n "$BAKASU_COMMIT_OVERRIDE" ]; then
+            commit="$BAKASU_COMMIT_OVERRIDE"
+            extra_flags+=(--allow-uapi-compatible-upgrade)
+          fi
+          if [ "$STRIP_KSU_SCHEME" = "true" ]; then
+            extra_flags+=(--strip-ksu-scheme)
+          fi
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          echo "RESOLVED_BAKASU_COMMIT=$commit" >> "$GITHUB_ENV"
+          git clone --filter=blob:none https://github.com/Baka-SU/BakaSU.git bakasu
+          git -C bakasu checkout --detach "$commit"
+          git -C bakasu submodule update --init --recursive
+          python3 .github/scripts/paired_manager.py prepare --source bakasu \
+            --evidence evidence --kernel-run "$KERNEL_RUN" \
+            --package "$KSU_PACKAGE_NAME" "${extra_flags[@]}" --report paired-manager
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Install the source-pinned Android toolchain
+        run: |
+          set -euo pipefail
+          ndk=$(sed -n 's/^ndk = "\([^"]*\)"/\1/p' bakasu/manager/gradle/libs.versions.toml)
+          build_tools=$(sed -n 's/^extra\["androidBuildToolsVersion"\] = "\([^"]*\)"/\1/p' bakasu/manager/build.gradle.kts)
+          compile_sdk=$(sed -n 's/^extra\["androidCompileSdkVersion"\] = \([0-9][0-9]*\)/\1/p' bakasu/manager/build.gradle.kts)
+          compile_minor=$(sed -n 's/^extra\["androidCompileSdkMinorVersion"\] = \([0-9][0-9]*\)/\1/p' bakasu/manager/build.gradle.kts)
+          test -n "$ndk" && test -n "$build_tools" && test -n "$compile_sdk"
+          platform="platforms;android-${compile_sdk}.${compile_minor:-0}"
+          sdkmanager "$platform" "build-tools;$build_tools" "ndk;$ndk" "cmake;3.22.1"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk" >> "$GITHUB_ENV"
+          echo "ANDROID_BUILD_TOOLS=$build_tools" >> "$GITHUB_ENV"
+      - name: Preserve the matching upstream installer payloads
+        run: |
+          set -euo pipefail
+          commit="$RESOLVED_BAKASU_COMMIT"
+          run=$(gh run list --repo Baka-SU/BakaSU --workflow build-manager.yml \
+            --commit "$commit" --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          test -n "$run" && test "$run" != null
+          gh run download "$run" --repo Baka-SU/BakaSU --pattern 'aarch64-*-lkm' \
+            --pattern ksuinit-aarch64 --dir upstream-payloads
+          find upstream-payloads -name '*_kernelsu.ko' -exec cp {} bakasu/userspace/ksud/bin/aarch64/ \;
+          cp upstream-payloads/ksuinit-aarch64/ksuinit bakasu/userspace/ksud/bin/aarch64/
+          printf '%s\n' "$run" > paired-manager/installer-payload-source-run.txt
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: aarch64-linux-android
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bakasu/userspace/ksud
+      - name: Test the actual asset link helper
+        run: |
+          set -euo pipefail
+          rustc --edition=2024 --test bakasu/userspace/ksud/src/asset_links.rs \
+            -o "$RUNNER_TEMP/ksud-asset-link-tests"
+          "$RUNNER_TEMP/ksud-asset-link-tests" --test-threads=1 | tee paired-manager/asset-link-tests.txt
+      - name: Build the paired ksud
+        run: |
+          set -euo pipefail
+          cargo install cargo-ndk --locked
+          clang --target=aarch64-linux-gnu -c -nostdlib \
+            -o bakasu/userspace/ksud/.lkm_image_bootstrap.o \
+            bakasu/userspace/ksud/src/lkm_image_bootstrap.S
+          cd bakasu/userspace/ksud
+          cargo ndk b -P 26 -t aarch64-linux-android -r --locked \
+            -Z build-std-features=optimize_for_size -Z trim-paths
+      - name: Build the paired manager
+        working-directory: bakasu/manager
+        run: |
+          set -euo pipefail
+          gradle_task=assembleRelease
+          if [ -f mobile/build.gradle.kts ]; then
+            gradle_task=:mobile:assembleRelease
+          fi
+          ./gradlew --refresh-dependencies --stacktrace "$gradle_task" -Pcommit="$(git rev-parse HEAD)" \
+            -PKSU_PACKAGE_NAME="$KSU_PACKAGE_NAME" -PKSU_NAME="$KSU_NAME"
+      - name: Package and verify the exact compiled daemon
+        run: |
+          python3 .github/scripts/paired_manager.py package --source bakasu \
+            --report paired-manager --zipalign "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/zipalign"
+      - name: Sign and verify the owner APK (when configured)
+        env:
+          OWNER_KEYSTORE: ${{ secrets.BAKASU_PAIRED_KEYSTORE }}
+          OWNER_STORE_PASSWORD: ${{ secrets.BAKASU_PAIRED_KEYSTORE_PASSWORD }}
+          OWNER_KEY_ALIAS: ${{ secrets.BAKASU_PAIRED_KEY_ALIAS }}
+          OWNER_CERT_SHA256: ${{ vars.BAKASU_MANAGER_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$OWNER_KEYSTORE" ]; then
+            echo 'Owner signing secrets not configured on this repo; keeping verified unsigned APK for local owner signing.'
+            exit 0
+          fi
+          test -n "$OWNER_STORE_PASSWORD" && test -n "$OWNER_KEY_ALIAS" && test -n "$OWNER_CERT_SHA256"
+          umask 077
+          owner_keystore_path=$(mktemp "$RUNNER_TEMP/bakasu-owner.XXXXXX.p12")
+          trap 'rm -f "$owner_keystore_path"' EXIT
+          printf '%s' "$OWNER_KEYSTORE" | base64 --decode > "$owner_keystore_path"
+          python3 .github/scripts/paired_manager.py sign --source bakasu \
+            --report paired-manager --apksigner "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/apksigner" \
+            --keystore "$owner_keystore_path" --alias "$OWNER_KEY_ALIAS" \
+            --password-env OWNER_STORE_PASSWORD --expected-cert-sha256 "$OWNER_CERT_SHA256"
+      - name: Upload paired manager and provenance
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: paired-manager-${{ env.KERNEL_SOURCE_RUN || github.run_id }}
+          path: paired-manager/
+          if-no-files-found: error

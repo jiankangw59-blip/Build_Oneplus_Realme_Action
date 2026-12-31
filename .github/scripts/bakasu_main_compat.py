@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 
-MAIN = "fa2d5e6d9b12ad1afea5e3c36463aca3ef6b42cd"
+MAIN = "e2a78aaaa089afe856797f5606aef766834a5ef3"
 SELINUX_BASE = "7b65bde0710b5e7c6f755545cb15a4abd417f3a8"
 RESTORE = (
     "kernel/selinux/rules.c", "kernel/selinux/sepolicy.c", "kernel/selinux/sepolicy.h",
