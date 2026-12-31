@@ -30,8 +30,8 @@
     },
     "patches/le9uo-6.6.89.patch": {
       "file": "patches/le9uo-6.6.118.patch",
-      "sha256": "92a4fdbe7b6ea4ca52a996f6af8825135906ed5ffb6502844247502418f9ccfe",
-      "adaptation": "Preserve proactive_swappiness and all OEM fields; use only the 6.6.118 padding byte after reclaim_idx, computing workingset thresholds once per reclaim pass."
+      "sha256": "5eebcb7ba3e947b22180ed702651d965b8d20085c48773a1eddc12471f87916a",
+      "adaptation": "Preserve proactive_swappiness and all OEM fields; use only the 6.6.118 padding byte after reclaim_idx, caching per-node workingset thresholds per jiffy."
     },
     "patches/cpuidle-refinement-6.6.89.patch": {
       "file": "patches/cpuidle-refinement-6.6.118.patch",

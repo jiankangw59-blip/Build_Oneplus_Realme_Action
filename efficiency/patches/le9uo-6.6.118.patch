@@ -232,7 +232,7 @@ diff --git a/mm/Kconfig b/mm/Kconfig
 diff --git a/mm/vmscan.c b/mm/vmscan.c
 --- a/mm/vmscan.c
 +++ b/mm/vmscan.c
-@@ -157,6 +157,14 @@
+@@ -157,6 +157,13 @@
  	/* The highest zone to isolate folios for reclaim from */
  	s8 reclaim_idx;
  
@@ -241,13 +241,12 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
 +	unsigned int anon_below_min:1;
 +	unsigned int clean_below_low:1;
 +	unsigned int clean_below_min:1;
-+	unsigned int workingset_prepared:1;
 +#endif
 +
  	/* This context's GFP mask */
  	gfp_t gfp_mask;
  
-@@ -194,6 +202,15 @@
+@@ -194,6 +201,17 @@
  #else
  #define prefetchw_prev_lru_folio(_folio, _base, _field) do { } while (0)
  #endif
@@ -260,10 +259,12 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
 +static u64 sysctl_clean_low_ratio_kb __read_mostly = 0;
 +static u64 sysctl_clean_min_ratio_kb __read_mostly = 0;
 +static u64 workingset_protection_prev_totalram __read_mostly = 0;
++static unsigned long ws_cache_jiffies[MAX_NUMNODES];
++static u8 ws_cache_flags[MAX_NUMNODES];
  
  /*
   * From 0 .. MAX_SWAPPINESS.  Higher means more swappy.
-@@ -1806,6 +1823,10 @@
+@@ -1806,6 +1824,10 @@
  		/* folio_update_gen() tried to promote this page? */
  		if (lru_gen_enabled() && !ignore_references &&
  		    folio_mapped(folio) && folio_test_referenced(folio))
@@ -274,7 +275,7 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
  			goto keep_locked;
  
  		/*
-@@ -3212,6 +3233,15 @@
+@@ -3212,6 +3234,15 @@
  	trace_android_rvh_set_balance_anon_file_reclaim(&balance_anon_file_reclaim);
  
  	/*
@@ -290,7 +291,7 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
  	 * If there is enough inactive page cache, we do not reclaim
  	 * anything from the anonymous working right now. But when balancing
  	 * anon and page cache files for reclaim, allow swapping of anon pages
-@@ -3358,6 +3388,14 @@
+@@ -3358,6 +3389,14 @@
  			BUG();
  		}
  
@@ -305,7 +306,7 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
  		nr[lru] = scan;
  	}
  }
-@@ -3375,6 +3413,102 @@
+@@ -3375,6 +3414,119 @@
  
  	/* Also valuable if anon pages can be demoted: */
  	return can_demote(pgdat->node_id, sc);
@@ -325,17 +326,27 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
 +
 +static void prepare_workingset_protection(pg_data_t *pgdat, struct scan_control *sc)
 +{
++	int nid = pgdat->node_id;
++	unsigned long now = jiffies;
 +	unsigned long node_mem_total;
 +	u8 anon_min, clean_low, clean_min;
-+
-+	if (likely(sc->workingset_prepared))
-+		return;
-+	sc->workingset_prepared = 1;
 +
 +	if (!READ_ONCE(sysctl_workingset_protection)) {
 +		sc->anon_below_min = 0;
 +		sc->clean_below_low = 0;
 +		sc->clean_below_min = 0;
++		return;
++	}
++
++	if (likely(READ_ONCE(workingset_protection_prev_totalram) != 0 &&
++		   READ_ONCE(ws_cache_jiffies[nid]) == now)) {
++		u8 flags;
++
++		smp_rmb();
++		flags = READ_ONCE(ws_cache_flags[nid]);
++		sc->anon_below_min = !!(flags & 1);
++		sc->clean_below_low = !!(flags & 2);
++		sc->clean_below_min = !!(flags & 4);
 +		return;
 +	}
 +
@@ -405,10 +416,17 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
 +		sc->clean_below_low = 0;
 +		sc->clean_below_min = 0;
 +	}
++
++	WRITE_ONCE(ws_cache_flags[nid],
++		   (sc->anon_below_min ? 1 : 0) |
++		   (sc->clean_below_low ? 2 : 0) |
++		   (sc->clean_below_min ? 4 : 0));
++	smp_wmb();
++	WRITE_ONCE(ws_cache_jiffies[nid], now);
  }
  
  #ifdef CONFIG_LRU_GEN
-@@ -5306,6 +5438,12 @@
+@@ -5306,6 +5456,12 @@
  	 */
  	if (!swappiness)
  		type = LRU_GEN_FILE;
@@ -421,7 +439,7 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
  	else if (min_seq[LRU_GEN_ANON] < min_seq[LRU_GEN_FILE])
  		type = LRU_GEN_ANON;
  	else if (swappiness == 1)
-@@ -5610,6 +5748,12 @@
+@@ -5610,6 +5766,12 @@
  	unsigned long reclaimed = sc->nr_reclaimed;
  	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
  	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
@@ -434,12 +452,11 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
  
  	/* lru_gen_age_node() called mem_cgroup_calculate_protection() */
  	if (mem_cgroup_below_min(NULL, memcg))
-@@ -6757,6 +6901,9 @@
+@@ -6757,6 +6919,8 @@
  	nr_scanned = sc->nr_scanned;
  
  	prepare_scan_count(pgdat, sc);
 +
-+	sc->workingset_prepared = 0;
 +	prepare_workingset_protection(pgdat, sc);
  
  	shrink_node_memcgs(pgdat, sc);
