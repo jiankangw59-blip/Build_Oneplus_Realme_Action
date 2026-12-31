@@ -1,0 +1,186 @@
+--- a/kernel/pid.c
++++ b/kernel/pid.c
+@@ -159,64 +159,76 @@
+ 	call_rcu(&pid->rcu, delayed_put_pid);
+ }
+ 
+-struct pid *alloc_pid(struct pid_namespace *ns, pid_t *set_tid,
+-		      size_t set_tid_size)
+-{
++struct pid *alloc_pid(struct pid_namespace *ns, pid_t *arg_set_tid,
++		      size_t arg_set_tid_size)
++{
++	int set_tid[MAX_PID_NS_LEVEL + 1] = {};
+ 	struct pid *pid;
+ 	enum pid_type type;
+ 	int i, nr;
+ 	struct pid_namespace *tmp;
+ 	struct upid *upid;
+ 	int retval = -ENOMEM;
++	bool retried_preload;
+ 
+ 	/*
+-	 * set_tid_size contains the size of the set_tid array. Starting at
++	 * arg_set_tid_size contains the size of the arg_set_tid array. Starting at
+ 	 * the most nested currently active PID namespace it tells alloc_pid()
+ 	 * which PID to set for a process in that most nested PID namespace
+-	 * up to set_tid_size PID namespaces. It does not have to set the PID
+-	 * for a process in all nested PID namespaces but set_tid_size must
++	 * up to arg_set_tid_size PID namespaces. It does not have to set the PID
++	 * for a process in all nested PID namespaces but arg_set_tid_size must
+ 	 * never be greater than the current ns->level + 1.
+ 	 */
+-	if (set_tid_size > ns->level + 1)
++	if (arg_set_tid_size > ns->level + 1)
+ 		return ERR_PTR(-EINVAL);
+ 
+ 	pid = kmem_cache_alloc(ns->pid_cachep, GFP_KERNEL);
+ 	if (!pid)
+ 		return ERR_PTR(retval);
+ 
+-	tmp = ns;
++	get_pid_ns(ns);
+ 	pid->level = ns->level;
+-
+-	for (i = ns->level; i >= 0; i--) {
+-		int tid = 0;
+-
+-		if (set_tid_size) {
+-			tid = set_tid[ns->level - i];
++	refcount_set(&pid->count, 1);
++	spin_lock_init(&pid->lock);
++	for (type = 0; type < PIDTYPE_MAX; ++type)
++		INIT_HLIST_HEAD(&pid->tasks[type]);
++	init_waitqueue_head(&pid->wait_pidfd);
++	INIT_HLIST_HEAD(&pid->inodes);
++
++	for (tmp = ns, i = ns->level; i >= 0; i--) {
++		if (arg_set_tid_size) {
++			int tid = set_tid[ns->level - i] = arg_set_tid[ns->level - i];
+ 
+ 			retval = -EINVAL;
+ 			if (tid < 1 || tid >= pid_max)
+-				goto out_free;
++				goto out_abort;
+ 			/*
+ 			 * Also fail if a PID != 1 is requested and
+ 			 * no PID 1 exists.
+ 			 */
+ 			if (tid != 1 && !tmp->child_reaper)
+-				goto out_free;
++				goto out_abort;
+ 			retval = -EPERM;
+ 			if (!checkpoint_restore_ns_capable(tmp->user_ns))
+-				goto out_free;
+-			set_tid_size--;
++				goto out_abort;
++			arg_set_tid_size--;
+ 		}
+ 
+-		idr_preload(GFP_KERNEL);
+-		spin_lock_irq(&pidmap_lock);
++		tmp = tmp->parent;
++	}
++
++	retried_preload = false;
++	idr_preload(GFP_KERNEL);
++	spin_lock_irq(&pidmap_lock);
++	for (tmp = ns, i = ns->level; i >= 0;) {
++		int tid = set_tid[ns->level - i];
+ 
+ 		if (tid) {
+ 			nr = idr_alloc(&tmp->idr, NULL, tid,
+ 				       tid + 1, GFP_ATOMIC);
+ 			/*
+ 			 * If ENOSPC is returned it means that the PID is
+-			 * alreay in use. Return EEXIST in that case.
++			 * already in use. Return EEXIST in that case.
+ 			 */
+ 			if (nr == -ENOSPC)
+ 				nr = -EEXIST;
+@@ -235,18 +247,28 @@
+ 			 */
+ 			nr = idr_alloc_cyclic(&tmp->idr, NULL, pid_min,
+ 					      pid_max, GFP_ATOMIC);
++			if (nr == -ENOSPC)
++				nr = -EAGAIN;
+ 		}
+-		spin_unlock_irq(&pidmap_lock);
+-		idr_preload_end();
+-
+-		if (nr < 0) {
+-			retval = (nr == -ENOSPC) ? -EAGAIN : nr;
++
++		if (unlikely(nr < 0)) {
++			if (nr == -ENOMEM && !retried_preload) {
++				spin_unlock_irq(&pidmap_lock);
++				idr_preload_end();
++				retried_preload = true;
++				idr_preload(GFP_KERNEL);
++				spin_lock_irq(&pidmap_lock);
++				continue;
++			}
++			retval = nr;
+ 			goto out_free;
+ 		}
+ 
+ 		pid->numbers[i].nr = nr;
+ 		pid->numbers[i].ns = tmp;
+ 		tmp = tmp->parent;
++		i--;
++		retried_preload = false;
+ 	}
+ 
+ 	/*
+@@ -258,35 +280,19 @@
+ 	 * change it even if there were an error code better suited.
+ 	 */
+ 	retval = -ENOMEM;
+-
+-	get_pid_ns(ns);
+-	refcount_set(&pid->count, 1);
+-	spin_lock_init(&pid->lock);
+-	for (type = 0; type < PIDTYPE_MAX; ++type)
+-		INIT_HLIST_HEAD(&pid->tasks[type]);
+-
+-	init_waitqueue_head(&pid->wait_pidfd);
+-	INIT_HLIST_HEAD(&pid->inodes);
+-
+-	upid = pid->numbers + ns->level;
+-	spin_lock_irq(&pidmap_lock);
+-	if (!(ns->pid_allocated & PIDNS_ADDING))
+-		goto out_unlock;
+-	for ( ; upid >= pid->numbers; --upid) {
++	if (unlikely(!(ns->pid_allocated & PIDNS_ADDING)))
++		goto out_free;
++	for (upid = pid->numbers + ns->level; upid >= pid->numbers; --upid) {
+ 		/* Make the PID visible to find_pid_ns. */
+ 		idr_replace(&upid->ns->idr, pid, upid->nr);
+ 		upid->ns->pid_allocated++;
+ 	}
+ 	spin_unlock_irq(&pidmap_lock);
++	idr_preload_end();
+ 
+ 	return pid;
+ 
+-out_unlock:
+-	spin_unlock_irq(&pidmap_lock);
+-	put_pid_ns(ns);
+-
+ out_free:
+-	spin_lock_irq(&pidmap_lock);
+ 	while (++i <= ns->level) {
+ 		upid = pid->numbers + i;
+ 		idr_remove(&upid->ns->idr, upid->nr);
+@@ -297,7 +303,10 @@
+ 		idr_set_cursor(&ns->idr, 0);
+ 
+ 	spin_unlock_irq(&pidmap_lock);
+-
++	idr_preload_end();
++
++out_abort:
++	put_pid_ns(ns);
+ 	kmem_cache_free(ns->pid_cachep, pid);
+ 	return ERR_PTR(retval);
+ }

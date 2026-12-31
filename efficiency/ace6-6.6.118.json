@@ -78,6 +78,24 @@
       "file": "patches/workqueue-default-unbound-0-5-6.6.patch",
       "sha256": "2b563655acc8e334fd09cf024b4047d9a1946dc17ee5ec20bbbc0d01383dfcf4",
       "source": "local: default unbound workqueue cpumask 0-5 without cmdline mutation"
+    },
+    {
+      "commit": "7ef28e8b8142",
+      "file": "patches/zsmalloc-lockless-zspage-free-6.6.118.patch",
+      "sha256": "b7660a45acc9ded0923eb1c8f2a76af6df3be4a25a94007ff30f633ce58d5d1e",
+      "source": "upstream backport: drop pool->lock before freeing empty zspage in zs_free and async_free_zspage"
+    },
+    {
+      "commit": "6d864a1b1825",
+      "file": "patches/pid-alloc-single-lock-6.6.118.patch",
+      "sha256": "4c651bf7c410e5d72ed9a1bff2b59561258b961d03f25e08e5a021e83dfdad7e",
+      "source": "upstream backport: acquire pidmap_lock once in alloc_pid"
+    },
+    {
+      "commit": "161ce1e692d0",
+      "file": "patches/fs-open-consume-path-6.6.118.patch",
+      "sha256": "535c9304020e44275e4e8241464ff0dc929f4919f88b11d7c7db335d7d837ac4",
+      "source": "upstream backport: avoid spurious path_get/put cycle in do_open via vfs_open_consume"
     }
   ]
 }

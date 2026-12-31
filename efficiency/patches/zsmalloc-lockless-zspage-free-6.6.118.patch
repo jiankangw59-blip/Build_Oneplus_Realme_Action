@@ -1,0 +1,85 @@
+--- a/mm/zsmalloc.c
++++ b/mm/zsmalloc.c
+@@ -844,16 +844,15 @@
+ 	return 0;
+ }
+ 
+-static void __free_zspage(struct zs_pool *pool, struct size_class *class,
+-				struct zspage *zspage)
++static void __free_zspage_lockless(struct zs_pool *pool,
++				   struct size_class *class,
++				   struct zspage *zspage)
+ {
+ 	struct page *page, *next;
+ 	int fg;
+ 	unsigned int class_idx;
+ 
+ 	get_zspage_mapping(zspage, &class_idx, &fg);
+-
+-	assert_spin_locked(&pool->lock);
+ 
+ 	VM_BUG_ON(get_zspage_inuse(zspage));
+ 	VM_BUG_ON(fg != ZS_INUSE_RATIO_0);
+@@ -870,9 +869,15 @@
+ 	} while (page != NULL);
+ 
+ 	cache_free_zspage(pool, zspage);
+-
++	atomic_long_sub(class->pages_per_zspage, &pool->pages_allocated);
++}
++
++static void __free_zspage(struct zs_pool *pool, struct size_class *class,
++				struct zspage *zspage)
++{
++	assert_spin_locked(&pool->lock);
+ 	class_stat_dec(class, ZS_OBJS_ALLOCATED, class->objs_per_zspage);
+-	atomic_long_sub(class->pages_per_zspage, &pool->pages_allocated);
++	__free_zspage_lockless(pool, class, zspage);
+ }
+ 
+ static void free_zspage(struct zs_pool *pool, struct size_class *class,
+@@ -1447,6 +1452,7 @@
+ void zs_free(struct zs_pool *pool, unsigned long handle)
+ {
+ 	struct zspage *zspage;
++	struct zspage *zspage_to_free = NULL;
+ 	struct page *f_page;
+ 	unsigned long obj;
+ 	struct size_class *class;
+@@ -1469,10 +1475,22 @@
+ 	obj_free(class->size, obj);
+ 
+ 	fullness = fix_fullness_group(class, zspage);
+-	if (fullness == ZS_INUSE_RATIO_0)
+-		free_zspage(pool, class, zspage);
++	if (fullness == ZS_INUSE_RATIO_0) {
++		VM_BUG_ON(get_zspage_inuse(zspage));
++		VM_BUG_ON(list_empty(&zspage->list));
++		if (trylock_zspage(zspage)) {
++			remove_zspage(class, zspage, ZS_INUSE_RATIO_0);
++			class_stat_dec(class, ZS_OBJS_ALLOCATED,
++				       class->objs_per_zspage);
++			zspage_to_free = zspage;
++		} else {
++			kick_deferred_free(pool);
++		}
++	}
+ 
+ 	spin_unlock(&pool->lock);
++	if (zspage_to_free)
++		__free_zspage_lockless(pool, class, zspage_to_free);
+ 	cache_free_handle(pool, handle);
+ }
+ EXPORT_SYMBOL_GPL(zs_free);
+@@ -1932,8 +1950,10 @@
+ 		VM_BUG_ON(fullness != ZS_INUSE_RATIO_0);
+ 		class = pool->size_class[class_idx];
+ 		spin_lock(&pool->lock);
+-		__free_zspage(pool, class, zspage);
++		class_stat_dec(class, ZS_OBJS_ALLOCATED,
++			       class->objs_per_zspage);
+ 		spin_unlock(&pool->lock);
++		__free_zspage_lockless(pool, class, zspage);
+ 	}
+ };
+ 

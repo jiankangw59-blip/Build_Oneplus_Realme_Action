@@ -1,0 +1,109 @@
+--- a/fs/internal.h
++++ b/fs/internal.h
+@@ -180,6 +180,7 @@
+ 		int flag);
+ int chown_common(const struct path *path, uid_t user, gid_t group);
+ extern int vfs_open(const struct path *, struct file *);
++int vfs_open_consume(struct path *, struct file *);
+ 
+ /*
+  * inode.c
+--- a/fs/namei.c
++++ b/fs/namei.c
+@@ -3727,6 +3727,7 @@
+ static int do_open(struct nameidata *nd,
+ 		   struct file *file, const struct open_flags *op)
+ {
++	struct vfsmount *mnt;
+ 	struct mnt_idmap *idmap;
+ 	int open_flag = op->open_flag;
+ 	bool do_truncate;
+@@ -3764,11 +3765,12 @@
+ 		error = mnt_want_write(nd->path.mnt);
+ 		if (error)
+ 			return error;
++		mnt = mntget(nd->path.mnt);
+ 		do_truncate = true;
+ 	}
+ 	error = may_open(idmap, &nd->path, acc_mode, open_flag);
+ 	if (!error && !(file->f_mode & FMODE_OPENED))
+-		error = vfs_open(&nd->path, file);
++		error = vfs_open_consume(&nd->path, file);
+ 	if (!error)
+ 		error = ima_file_check(file, op->acc_mode);
+ 	if (!error && do_truncate)
+@@ -3777,8 +3779,10 @@
+ 		WARN_ON(1);
+ 		error = -EINVAL;
+ 	}
+-	if (do_truncate)
+-		mnt_drop_write(nd->path.mnt);
++	if (do_truncate) {
++		mnt_drop_write(mnt);
++		mntput(mnt);
++	}
+ 	return error;
+ }
+ 
+--- a/fs/open.c
++++ b/fs/open.c
+@@ -899,14 +899,16 @@
+ 	return ksys_fchown(fd, user, group);
+ }
+ 
++/*
++ * Populate struct file.
++ * NOTE: assumes f_path is populated and consumes the caller's reference.
++ */
+ static int do_dentry_open(struct file *f,
+ 			  struct inode *inode,
+ 			  int (*open)(struct inode *, struct file *))
+ {
+ 	static const struct file_operations empty_fops = {};
+ 	int error;
+-
+-	path_get(&f->f_path);
+ 	f->f_inode = inode;
+ 	f->f_mapping = inode->i_mapping;
+ 	f->f_wb_err = filemap_sample_wb_err(f->f_mapping);
+@@ -1051,6 +1053,7 @@
+ 	BUG_ON(file->f_mode & FMODE_OPENED); /* once it's opened, it's opened */
+ 
+ 	file->f_path.dentry = dentry;
++	path_get(&file->f_path);
+ 	return do_dentry_open(file, d_backing_inode(dentry), open);
+ }
+ EXPORT_SYMBOL(finish_open);
+@@ -1092,7 +1095,16 @@
+ int vfs_open(const struct path *path, struct file *file)
+ {
+ 	file->f_path = *path;
++	path_get(&file->f_path);
+ 	return do_dentry_open(file, d_backing_inode(path->dentry), NULL);
++}
++
++int vfs_open_consume(struct path *path, struct file *file)
++{
++	file->f_path = *path;
++	path->mnt = NULL;
++	path->dentry = NULL;
++	return do_dentry_open(file, d_backing_inode(file->f_path.dentry), NULL);
+ }
+ 
+ struct file *dentry_open(const struct path *path, int flags,
+@@ -1181,6 +1193,7 @@
+ 		return f;
+ 
+ 	f->f_path = *path;
++	path_get(&f->f_path);
+ 	error = do_dentry_open(f, inode, NULL);
+ 	if (error) {
+ 		fput(f);
+@@ -1217,6 +1230,7 @@
+ 		return f;
+ 
+ 	f->f_path = *path;
++	path_get(&f->f_path);
+ 	path_get(real_path);
+ 	*backing_file_real_path(f) = *real_path;
+ 	error = do_dentry_open(f, d_inode(real_path->dentry), NULL);

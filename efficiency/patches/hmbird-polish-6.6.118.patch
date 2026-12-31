@@ -102,7 +102,28 @@
  /**
 --- a/kernel/sched/hmbird/hmbird_sched_proc.c
 +++ b/kernel/sched/hmbird/hmbird_sched_proc.c
-@@ -205,10 +205,13 @@
+@@ -185,11 +185,15 @@
+ 			const char __user *buf, size_t count, loff_t *ppos)
+ {
+ 	int *pval = (int *)pde_data(file_inode(file));
+-
+-	if (set_proc_buf_val(file, buf, count, pval))
+-		return -EFAULT;
+-
+-	sched_ravg_window_change(*pval);
++	int tmp_val;
++
++	if (set_proc_buf_val(file, buf, count, &tmp_val))
++		return -EFAULT;
++	if (tmp_val < 10 || tmp_val > 240)
++		return -EINVAL;
++
++	*pval = tmp_val;
++	sched_ravg_window_change(tmp_val);
+ 
+ 	return count;
+ }
+@@ -205,10 +209,13 @@
  
  	for_each_possible_cpu(cpu) {
  		policy = cpufreq_cpu_get(cpu);
@@ -119,7 +140,7 @@
  	}
  	return count;
  }
-@@ -285,7 +288,8 @@
+@@ -285,7 +292,8 @@
  	}
  
  	if ((enable_tmp != 0 && enable_tmp != 1) || (frame_per_sec_tmp != 30 && frame_per_sec_tmp
