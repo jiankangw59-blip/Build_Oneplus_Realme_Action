@@ -5,7 +5,12 @@
  * Enforces per-caller hidden UID visibility for getpriority(PRIO_USER),
  * setpriority(PRIO_USER), ioprio_get(IOPRIO_WHO_USER), and
  * ioprio_set(IOPRIO_WHO_USER) inside kernel space using an RCU-published
- * sorted table and a static-key zero-overhead fast path.
+ * compiled O(1) bitset table and a static-key zero-overhead fast path.
+ *
+ * Hot-path filtering in getpriority/setpriority uses constant-path branchless
+ * UID masking (`uid_scope_filter_uid`) with no `target_uid < 10000` early-exit
+ * branch, so absent UIDs across the UID 10000 boundary and hidden running UIDs
+ * execute the identical lookup and `find_user()` miss path.
  *
  * Controlled exclusively by root (CAP_SYS_ADMIN) or Android system_server
  * (AID_SYSTEM == 1000 in init_user_ns) via a private prctl() entry with no
@@ -38,10 +43,11 @@ struct uid_scope_snapshot {
 	struct rcu_head rcu;
 	u32 caller_count;
 	u32 total_targets;
+	u32 cross_targets_count;
 	u64 generation;
-	const struct uid_scope_caller_desc *callers;
-	const u32 *targets;
-	u8 body[];
+	struct uid_scope_caller_compiled *callers;
+	u32 *cross_targets;
+	u8 body[] __aligned(8);
 };
 
 DEFINE_STATIC_KEY_FALSE(uid_scope_active_key);
@@ -96,34 +102,53 @@ static bool uid_scope_is_authorized(void)
 	return false;
 }
 
-bool __uid_scope_is_hidden(kuid_t caller_kuid, kuid_t target_kuid)
+static __always_inline u32 uid_scope_check_hidden_bit(kuid_t caller_kuid,
+						      kuid_t target_kuid)
 {
 	struct uid_scope_snapshot *snap;
 	u32 caller_uid;
 	u32 target_uid;
-	bool hidden = false;
+	u32 bit = 0U;
 
-	if (!uid_valid(caller_kuid) || !uid_valid(target_kuid) ||
-	    uid_eq(caller_kuid, target_kuid))
-		return false;
+	/*
+	 * Early-exit checks depend ONLY on caller_kuid (never target_kuid) so
+	 * target UIDs below and above 10000 follow the exact same constant-path
+	 * bitset lookup with zero threshold timing step.
+	 */
+	if (!uid_valid(caller_kuid))
+		return 0U;
 
 	caller_uid = from_kuid(&init_user_ns, caller_kuid);
-	target_uid = from_kuid(&init_user_ns, target_kuid);
-	if (caller_uid < UID_SCOPE_MIN_APP_UID ||
-	    target_uid < UID_SCOPE_MIN_APP_UID)
-		return false;
+	if (caller_uid < UID_SCOPE_MIN_APP_UID)
+		return 0U;
+
+	target_uid = __kuid_val(target_kuid);
 
 	rcu_read_lock();
 	snap = rcu_dereference(uid_scope_current);
-	if (likely(snap) &&
-	    uid_scope_lookup_raw(snap->callers, snap->caller_count,
-				 snap->targets, caller_uid, target_uid)) {
-		this_cpu_inc(uid_scope_hits);
-		hidden = true;
+	if (likely(snap)) {
+		bit = uid_scope_lookup_compiled_ct(snap->callers,
+						   snap->caller_count,
+						   snap->cross_targets,
+						   caller_uid, target_uid);
+		this_cpu_add(uid_scope_hits, bit);
 	}
 	rcu_read_unlock();
 
-	return hidden;
+	return bit;
+}
+
+kuid_t __uid_scope_filter_uid(kuid_t caller_kuid, kuid_t target_kuid)
+{
+	u32 bit = uid_scope_check_hidden_bit(caller_kuid, target_kuid);
+	u32 eff = uid_scope_mask_uid_ct(__kuid_val(target_kuid), bit);
+
+	return KUIDT_INIT(eff);
+}
+
+bool __uid_scope_is_hidden(kuid_t caller_kuid, kuid_t target_kuid)
+{
+	return uid_scope_check_hidden_bit(caller_kuid, target_kuid) != 0U;
 }
 
 static long uid_scope_cmd_clear(void)
@@ -148,10 +173,16 @@ static long uid_scope_cmd_clear(void)
 static long uid_scope_cmd_set_table(const void __user *user_ptr)
 {
 	struct uid_scope_blob_hdr hdr;
+	const struct uid_scope_caller_desc *raw_callers;
+	const u32 *raw_targets;
 	struct uid_scope_snapshot *snap;
 	struct uid_scope_snapshot *old;
-	size_t body_bytes = 0;
-	size_t callers_bytes;
+	u8 *wire_body;
+	size_t wire_bytes = 0;
+	size_t raw_callers_bytes;
+	size_t compiled_callers_bytes;
+	size_t cross_bytes;
+	u32 cross_count;
 	int rc;
 
 	if (!user_ptr)
@@ -160,34 +191,56 @@ static long uid_scope_cmd_set_table(const void __user *user_ptr)
 	if (copy_from_user(&hdr, user_ptr, sizeof(hdr)))
 		return -EFAULT;
 
-	rc = uid_scope_calc_body_bytes(&hdr, &body_bytes);
+	rc = uid_scope_calc_body_bytes(&hdr, &wire_bytes);
 	if (rc)
 		return rc;
 
 	if (hdr.caller_count == 0U)
 		return uid_scope_cmd_clear();
 
-	snap = kvzalloc(sizeof(*snap) + body_bytes, GFP_KERNEL);
-	if (!snap)
+	wire_body = kvmalloc(wire_bytes, GFP_KERNEL);
+	if (!wire_body)
 		return -ENOMEM;
 
-	if (copy_from_user(snap->body, (const u8 __user *)user_ptr + sizeof(hdr),
-			   body_bytes)) {
-		kvfree(snap);
+	if (copy_from_user(wire_body, (const u8 __user *)user_ptr + sizeof(hdr),
+			   wire_bytes)) {
+		kvfree(wire_body);
 		return -EFAULT;
 	}
 
-	callers_bytes = (size_t)hdr.caller_count * sizeof(struct uid_scope_caller_desc);
-	snap->caller_count = hdr.caller_count;
-	snap->total_targets = hdr.total_targets;
-	snap->callers = (const struct uid_scope_caller_desc *)snap->body;
-	snap->targets = (const u32 *)(snap->body + callers_bytes);
+	raw_callers_bytes = (size_t)hdr.caller_count * sizeof(struct uid_scope_caller_desc);
+	raw_callers = (const struct uid_scope_caller_desc *)wire_body;
+	raw_targets = (const u32 *)(wire_body + raw_callers_bytes);
 
-	rc = uid_scope_validate_body(&hdr, snap->callers, snap->targets);
+	rc = uid_scope_validate_body(&hdr, raw_callers, raw_targets);
 	if (rc) {
-		kvfree(snap);
+		kvfree(wire_body);
 		return rc;
 	}
+
+	cross_count = uid_scope_count_cross_targets(raw_callers, hdr.caller_count,
+						    raw_targets);
+	compiled_callers_bytes = (size_t)hdr.caller_count *
+				 sizeof(struct uid_scope_caller_compiled);
+	cross_bytes = (size_t)cross_count * sizeof(u32);
+
+	snap = kvzalloc(sizeof(*snap) + compiled_callers_bytes + cross_bytes,
+			GFP_KERNEL);
+	if (!snap) {
+		kvfree(wire_body);
+		return -ENOMEM;
+	}
+
+	snap->caller_count = hdr.caller_count;
+	snap->total_targets = hdr.total_targets;
+	snap->cross_targets_count = cross_count;
+	snap->callers = (struct uid_scope_caller_compiled *)snap->body;
+	snap->cross_targets = cross_count ?
+		(u32 *)(snap->body + compiled_callers_bytes) : NULL;
+
+	uid_scope_compile_table(raw_callers, hdr.caller_count, raw_targets,
+				snap->callers, snap->cross_targets);
+	kvfree(wire_body);
 
 	mutex_lock(&uid_scope_write_lock);
 	old = rcu_dereference_protected(uid_scope_current,

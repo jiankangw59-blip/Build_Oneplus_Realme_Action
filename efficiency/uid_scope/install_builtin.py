@@ -24,8 +24,7 @@ SYS_FIND_USER_SEAM = (
     "\t\t\t\tgoto out_unlock;\t/* No processes for this user */\n"
 )
 SYS_FIND_USER_HOOK = (
-    "\t\t\tif (uid_scope_is_hidden(cred->uid, uid))\n"
-    "\t\t\t\tgoto out_unlock;\n"
+    "\t\t\tuid = uid_scope_filter_uid(cred->uid, uid);\n"
     "\t\t\tuser = find_user(uid);\n"
     "\t\t\tif (!user)\n"
     "\t\t\t\tgoto out_unlock;\t/* No processes for this user */\n"
