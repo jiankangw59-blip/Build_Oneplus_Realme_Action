@@ -1379,9 +1379,9 @@ jobs:
 
           if [ "${{ inputs.enable_uid_scope_filter }}" = true ]; then
             mkdir -p ../preflash/efficiency
-            grep -E '[[:space:]](uid_scope_try_prctl|__uid_scope_is_hidden)$' out/System.map \
+            grep -E '[[:space:]](uid_scope_try_prctl|__uid_scope_filter_uid|__uid_scope_adjust_getattr|__uid_scope_should_hide_child)$' out/System.map \
               | tee ../preflash/efficiency/uid-scope-filter.txt
-            test "$(wc -l < ../preflash/efficiency/uid-scope-filter.txt)" -ge 2
+            test "$(wc -l < ../preflash/efficiency/uid-scope-filter.txt)" -ge 4
             ! grep -q '^CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y$' out/.config
             ! grep -q '[[:space:]]susfs_is_priority_uid_filtered$' out/System.map
           fi

@@ -165,10 +165,134 @@ static void test_rejects_malformed_inputs(void)
 	assert(uid_scope_validate_body(&hdr, callers, targets) == -EINVAL);
 }
 
+static void test_vfs_table_and_case_insensitive_lookup(void)
+{
+	/* Sorted ASCII case-insensitively: bin.mt.plus < com.miHoYo.Genshin < com.suqi8.oshin */
+	const char str_pool[] = "bin.mt.plus\0com.miHoYo.Genshin\0com.suqi8.oshin\0";
+	struct uid_scope_vfs_pkg_desc pkgs[3] = {
+		{ .str_offset = 0, .str_len = 11, .reserved = 0 },
+		{ .str_offset = 12, .str_len = 18, .reserved = 0 },
+		{ .str_offset = 31, .str_len = 15, .reserved = 0 },
+	};
+	struct uid_scope_vfs_caller_desc raw_callers[2] = {
+		{ .caller_uid = 10374, .hidden_data_app_dirs = 24, .pkg_ref_offset = 0, .pkg_ref_count = 2 },
+		{ .caller_uid = 10400, .hidden_data_app_dirs = 1, .pkg_ref_offset = 2, .pkg_ref_count = 1 },
+	};
+	__u32 refs[3] = { 0, 1, 2 };
+	struct uid_scope_vfs_blob_hdr hdr = {
+		.abi_version = UID_SCOPE_VFS_ABI_VERSION,
+		.flags = 0,
+		.caller_count = 2,
+		.pkg_count = 3,
+		.total_refs = 3,
+		.str_bytes = sizeof(str_pool) - 1,
+	};
+	struct uid_scope_vfs_caller_compiled compiled[2];
+	size_t bytes = 0;
+
+	assert(uid_scope_vfs_calc_body_bytes(&hdr, &bytes) == 0);
+	assert(uid_scope_vfs_validate_body(&hdr, raw_callers, pkgs, refs, str_pool) == 0);
+
+	memset(compiled, 0, sizeof(compiled));
+	compiled[0].caller_uid = 10374;
+	compiled[0].user_id = 0;
+	compiled[0].hidden_data_app_dirs = 24;
+	compiled[0].pkg_ref_offset = 0;
+	compiled[0].pkg_ref_count = 2;
+	compiled[1].caller_uid = 10400;
+	compiled[1].user_id = 0;
+	compiled[1].hidden_data_app_dirs = 1;
+	compiled[1].pkg_ref_offset = 2;
+	compiled[1].pkg_ref_count = 1;
+
+	/* Exact + case-folded matches for caller 10374 */
+	assert(uid_scope_vfs_is_pkg_hidden(compiled, 2, pkgs, 3, refs, str_pool, 10374, "bin.mt.plus", 11));
+	assert(uid_scope_vfs_is_pkg_hidden(compiled, 2, pkgs, 3, refs, str_pool, 10374, "BIN.MT.PLUS", 11));
+	assert(uid_scope_vfs_is_pkg_hidden(compiled, 2, pkgs, 3, refs, str_pool, 10374, "com.mihoyo.genshin", 18));
+	assert(uid_scope_vfs_is_pkg_hidden(compiled, 2, pkgs, 3, refs, str_pool, 10374, "COM.MIHOYO.GENSHIN", 18));
+
+	/* Not hidden for 10374, but hidden for 10400 */
+	assert(!uid_scope_vfs_is_pkg_hidden(compiled, 2, pkgs, 3, refs, str_pool, 10374, "com.suqi8.oshin", 15));
+	assert(uid_scope_vfs_is_pkg_hidden(compiled, 2, pkgs, 3, refs, str_pool, 10400, "Com.Suqi8.Oshin", 15));
+	assert(!uid_scope_vfs_is_pkg_hidden(compiled, 2, pkgs, 3, refs, str_pool, 10400, "bin.mt.plus", 11));
+
+	/* Unscoped caller & system caller & dot entries */
+	assert(!uid_scope_vfs_is_pkg_hidden(compiled, 2, pkgs, 3, refs, str_pool, 10500, "bin.mt.plus", 11));
+	assert(!uid_scope_vfs_is_pkg_hidden(compiled, 2, pkgs, 3, refs, str_pool, 1000, "bin.mt.plus", 11));
+	assert(!uid_scope_vfs_is_pkg_hidden(compiled, 2, pkgs, 3, refs, str_pool, 10374, ".", 1));
+	assert(!uid_scope_vfs_is_pkg_hidden(compiled, 2, pkgs, 3, refs, str_pool, 10374, "..", 2));
+
+	/* Malformed VFS inputs */
+	{
+		struct uid_scope_vfs_pkg_desc bad_order[2] = { pkgs[1], pkgs[0] };
+		struct uid_scope_vfs_blob_hdr bad_hdr = hdr;
+
+		bad_hdr.pkg_count = 2;
+		bad_hdr.caller_count = 1;
+		bad_hdr.total_refs = 1;
+		assert(uid_scope_vfs_validate_body(&bad_hdr, raw_callers, bad_order, refs, str_pool) == -EINVAL);
+	}
+	{
+		/* Case-insensitive duplicate package rejected */
+		const char dup_pool[] = "com.Foo\0com.foo\0";
+		struct uid_scope_vfs_pkg_desc dup_pkgs[2] = {
+			{ .str_offset = 0, .str_len = 7, .reserved = 0 },
+			{ .str_offset = 8, .str_len = 7, .reserved = 0 },
+		};
+		struct uid_scope_vfs_blob_hdr dup_hdr = {
+			.abi_version = UID_SCOPE_VFS_ABI_VERSION,
+			.flags = 0,
+			.caller_count = 1,
+			.pkg_count = 2,
+			.total_refs = 1,
+			.str_bytes = sizeof(dup_pool) - 1,
+		};
+		struct uid_scope_vfs_caller_desc one_caller[1] = {
+			{ .caller_uid = 10374, .hidden_data_app_dirs = 0, .pkg_ref_offset = 0, .pkg_ref_count = 1 },
+		};
+		__u32 one_ref[1] = { 0 };
+
+		assert(uid_scope_vfs_validate_body(&dup_hdr, one_caller, dup_pkgs, one_ref, dup_pool) == -EINVAL);
+	}
+}
+
+static void test_dir_stat_scaling(void)
+{
+	__u32 nlink = 0;
+	__u64 size = 0;
+	__u64 blocks = 0;
+
+	/* Blacklist mode: 259 -> 234 (25 hidden) */
+	uid_scope_scale_dir_stat(259, 24576, 48, 4096, 25, &nlink, &size, &blocks);
+	assert(nlink == 234U);
+	assert(size == 24576U);
+	assert(blocks == 48U);
+
+	/* Whitelist mode: 259 -> 39 (220 hidden) -> shrinks to 1 dir block (4096B / 8 blocks) */
+	uid_scope_scale_dir_stat(259, 24576, 48, 4096, 220, &nlink, &size, &blocks);
+	assert(nlink == 39U);
+	assert(size == 4096U);
+	assert(blocks == 8U);
+
+	/* All hidden: clamps safely to nlink == 2, 1 block */
+	uid_scope_scale_dir_stat(259, 24576, 48, 4096, 500, &nlink, &size, &blocks);
+	assert(nlink == 2U);
+	assert(size == 4096U);
+	assert(blocks == 8U);
+
+	/* Small inline dir (Android/obb: 3452B <= 4096B): keeps size/blocks intact, deducts nlink */
+	uid_scope_scale_dir_stat(29, 3452, 7, 4096, 4, &nlink, &size, &blocks);
+	assert(nlink == 25U);
+	assert(size == 3452U);
+	assert(blocks == 7U);
+}
+
 int main(void)
 {
 	test_valid_multi_caller_and_multi_user();
 	test_rejects_malformed_inputs();
+	test_vfs_table_and_case_insensitive_lookup();
+	test_dir_stat_scaling();
 	printf("test_uid_scope_table: PASS\n");
 	return 0;
 }

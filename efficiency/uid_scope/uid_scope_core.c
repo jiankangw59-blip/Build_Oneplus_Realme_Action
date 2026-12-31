@@ -1,16 +1,29 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Built-in per-caller priority UID scope filter.
+ * Built-in per-caller UID and VFS visibility scope filter.
  *
- * Enforces per-caller hidden UID visibility for getpriority(PRIO_USER),
- * setpriority(PRIO_USER), ioprio_get(IOPRIO_WHO_USER), and
- * ioprio_set(IOPRIO_WHO_USER) inside kernel space using an RCU-published
- * compiled O(1) bitset table and a static-key zero-overhead fast path.
+ * 1. Syscall UID scope (`uid_scope_active_key`):
+ *    Enforces per-caller hidden UID visibility for getpriority(PRIO_USER),
+ *    setpriority(PRIO_USER), ioprio_get(IOPRIO_WHO_USER), and
+ *    ioprio_set(IOPRIO_WHO_USER) inside kernel space using an RCU-published
+ *    compiled O(1) bitset table with constant-path branchless UID masking
+ *    (`uid_scope_filter_uid`) and no `target_uid < 10000` early-exit branch.
  *
- * Hot-path filtering in getpriority/setpriority uses constant-path branchless
- * UID masking (`uid_scope_filter_uid`) with no `target_uid < 10000` early-exit
- * branch, so absent UIDs across the UID 10000 boundary and hidden running UIDs
- * execute the identical lookup and `find_user()` miss path.
+ * 2. VFS visibility scope (`uid_scope_vfs_active_key`):
+ *    Enforces per-caller native-conforming filesystem visibility:
+ *    - `/data/app` directory `stat` (`st_nlink`, `st_size`, `st_blocks`)
+ *      dynamically aligned per caller from true inode metadata minus
+ *      `hidden_data_app_dirs`.
+ *    - External storage `/storage/emulated/<user>/Android/{data,obb,media}`
+ *      (and backing `/data/media/<user>/Android/{data,obb,media}`):
+ *      - Parent directory `st_nlink`/`st_size`/`st_blocks` dynamically aligned
+ *        per caller based on actual existing hidden subdirectories.
+ *      - Non-destructive per-caller child hiding on lookup/open/create/mkdir/
+ *        rmdir/unlink/rename (zero dcache poisoning, ASCII case-insensitive to
+ *        match Android FUSE semantics, returning `-ENOENT` on lookup/delete and
+ *        `-EACCES` on create/mkdir so hidden packages are indistinguishable from
+ *        non-existent packages).
+ *      - Per-caller `readdir`/`getdents` entry filtering on watched directories.
  *
  * Controlled exclusively by root (CAP_SYS_ADMIN) or Android system_server
  * (AID_SYSTEM == 1000 in init_user_ns) via a private prctl() entry with no
@@ -21,16 +34,22 @@
 #include <linux/capability.h>
 #include <linux/cpumask.h>
 #include <linux/cred.h>
+#include <linux/dcache.h>
 #include <linux/errno.h>
+#include <linux/fs.h>
 #include <linux/jump_label.h>
+#include <linux/kernel.h>
 #include <linux/limits.h>
+#include <linux/magic.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
+#include <linux/namei.h>
 #include <linux/percpu.h>
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
 #include <linux/security.h>
 #include <linux/slab.h>
+#include <linux/stat.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/uidgid.h>
@@ -50,12 +69,59 @@ struct uid_scope_snapshot {
 	u8 body[] __aligned(8);
 };
 
+struct uid_scope_dir_id {
+	bool fuse_valid;
+	bool lower_valid;
+	dev_t fuse_dev;
+	unsigned long fuse_ino;
+	dev_t lower_dev;
+	unsigned long lower_ino;
+};
+
+struct uid_scope_user_dirs {
+	u32 user_id;
+	struct uid_scope_dir_id cats[UID_SCOPE_EXT_CAT_COUNT];
+};
+
+struct uid_scope_vfs_snapshot {
+	struct rcu_head rcu;
+	u32 caller_count;
+	u32 pkg_count;
+	u32 total_refs;
+	u32 str_bytes;
+	u32 user_count;
+	u64 generation;
+	bool data_app_valid;
+	dev_t data_app_dev;
+	unsigned long data_app_ino;
+	struct uid_scope_user_dirs users[UID_SCOPE_VFS_MAX_USERS];
+	struct uid_scope_vfs_caller_compiled *callers;
+	struct uid_scope_vfs_pkg_desc *pkgs;
+	u32 *pkg_refs;
+	char *str_pool;
+	u8 body[] __aligned(8);
+};
+
 DEFINE_STATIC_KEY_FALSE(uid_scope_active_key);
+DEFINE_STATIC_KEY_FALSE(uid_scope_vfs_active_key);
 
 static DEFINE_MUTEX(uid_scope_write_lock);
 static struct uid_scope_snapshot __rcu *uid_scope_current;
+static struct uid_scope_vfs_snapshot __rcu *uid_scope_vfs_current;
+
 static DEFINE_PER_CPU(u64, uid_scope_hits);
+static DEFINE_PER_CPU(u64, uid_scope_vfs_stat_hits);
+static DEFINE_PER_CPU(u64, uid_scope_vfs_lookup_hits);
+static DEFINE_PER_CPU(u64, uid_scope_vfs_readdir_hits);
+
 static u64 uid_scope_generation;
+static u64 uid_scope_vfs_generation;
+
+static const char *const uid_scope_ext_cat_names[UID_SCOPE_EXT_CAT_COUNT] = {
+	[UID_SCOPE_EXT_DATA] = "data",
+	[UID_SCOPE_EXT_OBB] = "obb",
+	[UID_SCOPE_EXT_MEDIA] = "media",
+};
 
 static bool uid_scope_is_system_server_ctx(void)
 {
@@ -101,6 +167,8 @@ static bool uid_scope_is_authorized(void)
 
 	return false;
 }
+
+/* ---------------- Priority / ioprio UID scope ---------------- */
 
 static __always_inline u32 uid_scope_check_hidden_bit(kuid_t caller_kuid,
 						      kuid_t target_kuid)
@@ -151,9 +219,284 @@ bool __uid_scope_is_hidden(kuid_t caller_kuid, kuid_t target_kuid)
 	return uid_scope_check_hidden_bit(caller_kuid, target_kuid) != 0U;
 }
 
+/* ---------------- VFS visibility scope ---------------- */
+
+static bool uid_scope_resolve_dir(const char *pathname, dev_t *out_dev,
+				  unsigned long *out_ino)
+{
+	struct path p;
+	struct inode *inode;
+	bool ok = false;
+
+	if (kern_path(pathname, LOOKUP_FOLLOW | LOOKUP_DIRECTORY, &p) != 0)
+		return false;
+
+	inode = d_backing_inode(p.dentry);
+	if (inode && S_ISDIR(inode->i_mode) && inode->i_sb) {
+		*out_dev = inode->i_sb->s_dev;
+		*out_ino = inode->i_ino;
+		ok = true;
+	}
+	path_put(&p);
+	return ok;
+}
+
+static bool uid_scope_path_exists(const char *pathname)
+{
+	struct path p;
+
+	if (kern_path(pathname, 0, &p) != 0)
+		return false;
+	path_put(&p);
+	return true;
+}
+
+static __always_inline bool uid_scope_match_ext_dir(
+	const struct uid_scope_vfs_snapshot *snap,
+	const struct inode *dir,
+	u32 *out_user_id,
+	u32 *out_cat)
+{
+	struct super_block *sb;
+	unsigned long ino;
+	dev_t dev;
+	bool is_fuse;
+	u32 u, cat;
+
+	if (unlikely(!dir))
+		return false;
+	sb = dir->i_sb;
+	if (unlikely(!sb))
+		return false;
+
+	ino = dir->i_ino;
+	dev = sb->s_dev;
+	is_fuse = (sb->s_magic == FUSE_SUPER_MAGIC);
+
+	for (u = 0; u < snap->user_count; u++) {
+		const struct uid_scope_user_dirs *ud = &snap->users[u];
+
+		for (cat = 0; cat < UID_SCOPE_EXT_CAT_COUNT; cat++) {
+			const struct uid_scope_dir_id *d = &ud->cats[cat];
+
+			if (is_fuse) {
+				if (d->fuse_valid && ino == d->fuse_ino &&
+				    (dev == d->fuse_dev || d->fuse_dev == 0)) {
+					if (out_user_id)
+						*out_user_id = ud->user_id;
+					if (out_cat)
+						*out_cat = cat;
+					return true;
+				}
+				/*
+				 * Android MediaProvider FUSE preserves the
+				 * backing /data/media inode number across FUSE
+				 * daemon restarts (when anonymous s_dev changes).
+				 */
+				if (d->lower_valid && ino == d->lower_ino) {
+					if (out_user_id)
+						*out_user_id = ud->user_id;
+					if (out_cat)
+						*out_cat = cat;
+					return true;
+				}
+			} else if (d->lower_valid && ino == d->lower_ino &&
+				   dev == d->lower_dev) {
+				if (out_user_id)
+					*out_user_id = ud->user_id;
+				if (out_cat)
+					*out_cat = cat;
+				return true;
+			}
+		}
+	}
+
+	return false;
+}
+
+void __uid_scope_adjust_getattr(const struct path *path, struct kstat *stat)
+{
+	struct uid_scope_vfs_snapshot *snap;
+	const struct uid_scope_vfs_caller_compiled *caller;
+	struct inode *inode;
+	u32 caller_uid;
+	u32 user_id = 0;
+	u32 cat = 0;
+	u32 hidden = 0;
+	u32 orig_nlink;
+	u64 orig_size;
+	u64 orig_blocks;
+	u32 blksize;
+	u32 new_nlink;
+	u64 new_size;
+	u64 new_blocks;
+	bool is_data_app = false;
+
+	if (unlikely(!path || !path->dentry || !stat || !S_ISDIR(stat->mode)))
+		return;
+
+	caller_uid = from_kuid(&init_user_ns, current_uid());
+	if (caller_uid < UID_SCOPE_MIN_APP_UID)
+		return;
+
+	inode = d_backing_inode(path->dentry);
+	if (unlikely(!inode || !inode->i_sb))
+		return;
+
+	rcu_read_lock();
+	snap = rcu_dereference(uid_scope_vfs_current);
+	if (unlikely(!snap))
+		goto out_unlock;
+
+	if (snap->data_app_valid &&
+	    inode->i_ino == snap->data_app_ino &&
+	    inode->i_sb->s_dev == snap->data_app_dev) {
+		is_data_app = true;
+	} else if (!uid_scope_match_ext_dir(snap, inode, &user_id, &cat)) {
+		goto out_unlock;
+	}
+
+	caller = uid_scope_vfs_find_caller(snap->callers, snap->caller_count,
+					   caller_uid);
+	if (!caller)
+		goto out_unlock;
+
+	if (is_data_app) {
+		hidden = caller->hidden_data_app_dirs;
+		if (hidden == 0U)
+			goto out_unlock;
+		/*
+		 * Always derive from the true underlying inode metadata so
+		 * scoped callers remain accurate even if another layer applied
+		 * a static global kstat override on /data/app.
+		 */
+		orig_nlink = inode->i_nlink;
+		orig_size = (u64)i_size_read(inode);
+		orig_blocks = (u64)inode->i_blocks;
+		blksize = i_blocksize(inode);
+	} else {
+		if (caller->user_id != user_id)
+			goto out_unlock;
+		hidden = caller->hidden_ext_dirs[cat];
+		if (hidden == 0U)
+			goto out_unlock;
+		orig_nlink = stat->nlink;
+		orig_size = (u64)stat->size;
+		orig_blocks = (u64)stat->blocks;
+		blksize = stat->blksize ? stat->blksize : 4096U;
+	}
+
+	uid_scope_scale_dir_stat(orig_nlink, orig_size, orig_blocks, blksize,
+				 hidden, &new_nlink, &new_size, &new_blocks);
+	stat->nlink = new_nlink;
+	stat->size = (loff_t)new_size;
+	stat->blocks = new_blocks;
+	this_cpu_inc(uid_scope_vfs_stat_hits);
+
+out_unlock:
+	rcu_read_unlock();
+}
+
+bool __uid_scope_is_watched_dir(const struct inode *dir)
+{
+	struct uid_scope_vfs_snapshot *snap;
+	u32 caller_uid;
+	bool match = false;
+
+	if (unlikely(!dir))
+		return false;
+
+	caller_uid = from_kuid(&init_user_ns, current_uid());
+	if (caller_uid < UID_SCOPE_MIN_APP_UID)
+		return false;
+
+	rcu_read_lock();
+	snap = rcu_dereference(uid_scope_vfs_current);
+	if (likely(snap) && uid_scope_match_ext_dir(snap, dir, NULL, NULL)) {
+		if (uid_scope_vfs_find_caller(snap->callers, snap->caller_count,
+					      caller_uid))
+			match = true;
+	}
+	rcu_read_unlock();
+
+	return match;
+}
+
+static bool uid_scope_check_hidden_child_common(const struct inode *dir,
+						const char *name,
+						size_t namlen,
+						bool is_readdir)
+{
+	struct uid_scope_vfs_snapshot *snap;
+	u32 caller_uid;
+	bool hide = false;
+
+	if (unlikely(!dir || !name || namlen < 3U ||
+		     namlen > UID_SCOPE_VFS_MAX_PKG_LEN || name[0] == '.'))
+		return false;
+
+	caller_uid = from_kuid(&init_user_ns, current_uid());
+	if (caller_uid < UID_SCOPE_MIN_APP_UID)
+		return false;
+
+	rcu_read_lock();
+	snap = rcu_dereference(uid_scope_vfs_current);
+	if (likely(snap) && uid_scope_match_ext_dir(snap, dir, NULL, NULL)) {
+		hide = uid_scope_vfs_is_pkg_hidden(snap->callers,
+						   snap->caller_count,
+						   snap->pkgs,
+						   snap->pkg_count,
+						   snap->pkg_refs,
+						   snap->str_pool,
+						   caller_uid,
+						   name, namlen);
+		if (hide) {
+			if (is_readdir)
+				this_cpu_inc(uid_scope_vfs_readdir_hits);
+			else
+				this_cpu_inc(uid_scope_vfs_lookup_hits);
+		}
+	}
+	rcu_read_unlock();
+
+	return hide;
+}
+
+bool __uid_scope_should_hide_name(const struct inode *dir, const char *name,
+				  int namlen)
+{
+	if (unlikely(namlen <= 0))
+		return false;
+	return uid_scope_check_hidden_child_common(dir, name, (size_t)namlen, true);
+}
+
+bool __uid_scope_should_hide_child(const struct inode *dir,
+				   const struct qstr *name)
+{
+	if (unlikely(!name))
+		return false;
+	return uid_scope_check_hidden_child_common(dir, name->name, name->len, false);
+}
+
+/* ---------------- Control plane (private prctl) ---------------- */
+
+static void uid_scope_vfs_clear_locked(struct uid_scope_vfs_snapshot **out_old)
+{
+	struct uid_scope_vfs_snapshot *old;
+
+	old = rcu_dereference_protected(uid_scope_vfs_current,
+					lockdep_is_held(&uid_scope_write_lock));
+	rcu_assign_pointer(uid_scope_vfs_current, NULL);
+	WRITE_ONCE(uid_scope_vfs_generation, uid_scope_vfs_generation + 1);
+	if (old)
+		static_branch_disable(&uid_scope_vfs_active_key);
+	*out_old = old;
+}
+
 static long uid_scope_cmd_clear(void)
 {
 	struct uid_scope_snapshot *old;
+	struct uid_scope_vfs_snapshot *old_vfs = NULL;
 
 	mutex_lock(&uid_scope_write_lock);
 	old = rcu_dereference_protected(uid_scope_current,
@@ -162,10 +505,13 @@ static long uid_scope_cmd_clear(void)
 	WRITE_ONCE(uid_scope_generation, uid_scope_generation + 1);
 	if (old)
 		static_branch_disable(&uid_scope_active_key);
+	uid_scope_vfs_clear_locked(&old_vfs);
 	mutex_unlock(&uid_scope_write_lock);
 
 	if (old)
 		kvfree_rcu(old, rcu);
+	if (old_vfs)
+		kvfree_rcu(old_vfs, rcu);
 
 	return 0;
 }
@@ -195,8 +541,19 @@ static long uid_scope_cmd_set_table(const void __user *user_ptr)
 	if (rc)
 		return rc;
 
-	if (hdr.caller_count == 0U)
-		return uid_scope_cmd_clear();
+	if (hdr.caller_count == 0U) {
+		mutex_lock(&uid_scope_write_lock);
+		old = rcu_dereference_protected(uid_scope_current,
+						lockdep_is_held(&uid_scope_write_lock));
+		rcu_assign_pointer(uid_scope_current, NULL);
+		WRITE_ONCE(uid_scope_generation, uid_scope_generation + 1);
+		if (old)
+			static_branch_disable(&uid_scope_active_key);
+		mutex_unlock(&uid_scope_write_lock);
+		if (old)
+			kvfree_rcu(old, rcu);
+		return 0;
+	}
 
 	wire_body = kvmalloc(wire_bytes, GFP_KERNEL);
 	if (!wire_body)
@@ -258,6 +615,243 @@ static long uid_scope_cmd_set_table(const void __user *user_ptr)
 	return 0;
 }
 
+static void uid_scope_vfs_resolve_dirs_and_counts(struct uid_scope_vfs_snapshot *snap)
+{
+	const struct cred *old_cred;
+	char *pathbuf;
+	u8 *exists_mask = NULL;
+	u32 u, cat, i, j;
+
+	pathbuf = kmalloc(PATH_MAX, GFP_KERNEL);
+	if (!pathbuf)
+		return;
+
+	if (snap->user_count > 0U && snap->pkg_count > 0U)
+		exists_mask = kvzalloc((size_t)snap->user_count * snap->pkg_count,
+				       GFP_KERNEL);
+
+	/*
+	 * system_server (AID_SYSTEM) lacks DAC/SELinux traverse rights on
+	 * /storage (everybody) and /data/media, so resolve watched directory
+	 * inodes and existing external subdir counts under init_cred once per
+	 * publish.
+	 */
+	old_cred = override_creds(&init_cred);
+
+	snap->data_app_valid = uid_scope_resolve_dir("/data/app",
+						     &snap->data_app_dev,
+						     &snap->data_app_ino);
+
+	for (u = 0; u < snap->user_count; u++) {
+		struct uid_scope_user_dirs *ud = &snap->users[u];
+
+		for (cat = 0; cat < UID_SCOPE_EXT_CAT_COUNT; cat++) {
+			struct uid_scope_dir_id *d = &ud->cats[cat];
+
+			snprintf(pathbuf, PATH_MAX,
+				 "/storage/emulated/%u/Android/%s",
+				 ud->user_id, uid_scope_ext_cat_names[cat]);
+			d->fuse_valid = uid_scope_resolve_dir(pathbuf,
+							      &d->fuse_dev,
+							      &d->fuse_ino);
+
+			snprintf(pathbuf, PATH_MAX,
+				 "/data/media/%u/Android/%s",
+				 ud->user_id, uid_scope_ext_cat_names[cat]);
+			d->lower_valid = uid_scope_resolve_dir(pathbuf,
+							       &d->lower_dev,
+							       &d->lower_ino);
+
+			if (!exists_mask)
+				continue;
+
+			for (i = 0; i < snap->pkg_count; i++) {
+				const struct uid_scope_vfs_pkg_desc *p = &snap->pkgs[i];
+
+				snprintf(pathbuf, PATH_MAX,
+					 "/data/media/%u/Android/%s/%s",
+					 ud->user_id,
+					 uid_scope_ext_cat_names[cat],
+					 snap->str_pool + p->str_offset);
+				if (uid_scope_path_exists(pathbuf))
+					exists_mask[(size_t)u * snap->pkg_count + i] |=
+						(u8)(1U << cat);
+			}
+		}
+	}
+
+	revert_creds(old_cred);
+	kfree(pathbuf);
+
+	if (!exists_mask)
+		return;
+
+	for (i = 0; i < snap->caller_count; i++) {
+		struct uid_scope_vfs_caller_compiled *c = &snap->callers[i];
+		u32 u_idx = snap->user_count;
+
+		for (u = 0; u < snap->user_count; u++) {
+			if (snap->users[u].user_id == c->user_id) {
+				u_idx = u;
+				break;
+			}
+		}
+		if (u_idx >= snap->user_count)
+			continue;
+
+		for (j = 0; j < c->pkg_ref_count; j++) {
+			u32 pkg_id = snap->pkg_refs[c->pkg_ref_offset + j];
+			u8 mask = exists_mask[(size_t)u_idx * snap->pkg_count + pkg_id];
+
+			for (cat = 0; cat < UID_SCOPE_EXT_CAT_COUNT; cat++) {
+				if (mask & (1U << cat))
+					c->hidden_ext_dirs[cat]++;
+			}
+		}
+	}
+
+	kvfree(exists_mask);
+}
+
+static long uid_scope_cmd_set_vfs_table(const void __user *user_ptr)
+{
+	struct uid_scope_vfs_blob_hdr hdr;
+	const struct uid_scope_vfs_caller_desc *raw_callers;
+	const struct uid_scope_vfs_pkg_desc *raw_pkgs;
+	const u32 *raw_refs;
+	const char *raw_strs;
+	struct uid_scope_vfs_snapshot *snap;
+	struct uid_scope_vfs_snapshot *old = NULL;
+	u8 *wire_body;
+	size_t wire_bytes = 0;
+	size_t raw_callers_bytes;
+	size_t pkgs_bytes;
+	size_t refs_bytes;
+	size_t compiled_callers_bytes;
+	size_t snap_bytes;
+	u32 i, u;
+	int rc;
+
+	if (!user_ptr)
+		return -EINVAL;
+
+	if (copy_from_user(&hdr, user_ptr, sizeof(hdr)))
+		return -EFAULT;
+
+	rc = uid_scope_vfs_calc_body_bytes(&hdr, &wire_bytes);
+	if (rc)
+		return rc;
+
+	if (hdr.caller_count == 0U) {
+		mutex_lock(&uid_scope_write_lock);
+		uid_scope_vfs_clear_locked(&old);
+		mutex_unlock(&uid_scope_write_lock);
+		if (old)
+			kvfree_rcu(old, rcu);
+		return 0;
+	}
+
+	wire_body = kvmalloc(wire_bytes, GFP_KERNEL);
+	if (!wire_body)
+		return -ENOMEM;
+
+	if (copy_from_user(wire_body, (const u8 __user *)user_ptr + sizeof(hdr),
+			   wire_bytes)) {
+		kvfree(wire_body);
+		return -EFAULT;
+	}
+
+	raw_callers_bytes = (size_t)hdr.caller_count * sizeof(struct uid_scope_vfs_caller_desc);
+	pkgs_bytes = (size_t)hdr.pkg_count * sizeof(struct uid_scope_vfs_pkg_desc);
+	refs_bytes = (size_t)hdr.total_refs * sizeof(u32);
+
+	raw_callers = (const struct uid_scope_vfs_caller_desc *)wire_body;
+	raw_pkgs = hdr.pkg_count ?
+		(const struct uid_scope_vfs_pkg_desc *)(wire_body + raw_callers_bytes) : NULL;
+	raw_refs = hdr.total_refs ?
+		(const u32 *)(wire_body + raw_callers_bytes + pkgs_bytes) : NULL;
+	raw_strs = hdr.str_bytes ?
+		(const char *)(wire_body + raw_callers_bytes + pkgs_bytes + refs_bytes) : NULL;
+
+	rc = uid_scope_vfs_validate_body(&hdr, raw_callers, raw_pkgs, raw_refs, raw_strs);
+	if (rc) {
+		kvfree(wire_body);
+		return rc;
+	}
+
+	compiled_callers_bytes = (size_t)hdr.caller_count *
+				 sizeof(struct uid_scope_vfs_caller_compiled);
+	snap_bytes = sizeof(*snap) + compiled_callers_bytes + pkgs_bytes +
+		     refs_bytes + (size_t)hdr.str_bytes;
+	snap = kvzalloc(snap_bytes, GFP_KERNEL);
+	if (!snap) {
+		kvfree(wire_body);
+		return -ENOMEM;
+	}
+
+	snap->caller_count = hdr.caller_count;
+	snap->pkg_count = hdr.pkg_count;
+	snap->total_refs = hdr.total_refs;
+	snap->str_bytes = hdr.str_bytes;
+	snap->callers = (struct uid_scope_vfs_caller_compiled *)snap->body;
+	snap->pkgs = hdr.pkg_count ?
+		(struct uid_scope_vfs_pkg_desc *)(snap->body + compiled_callers_bytes) : NULL;
+	snap->pkg_refs = hdr.total_refs ?
+		(u32 *)(snap->body + compiled_callers_bytes + pkgs_bytes) : NULL;
+	snap->str_pool = hdr.str_bytes ?
+		(char *)(snap->body + compiled_callers_bytes + pkgs_bytes + refs_bytes) : NULL;
+
+	if (pkgs_bytes)
+		memcpy(snap->pkgs, raw_pkgs, pkgs_bytes);
+	if (refs_bytes)
+		memcpy(snap->pkg_refs, raw_refs, refs_bytes);
+	if (hdr.str_bytes)
+		memcpy(snap->str_pool, raw_strs, hdr.str_bytes);
+
+	for (i = 0; i < hdr.caller_count; i++) {
+		const struct uid_scope_vfs_caller_desc *rc_item = &raw_callers[i];
+		struct uid_scope_vfs_caller_compiled *cc = &snap->callers[i];
+		u32 uid_user = rc_item->caller_uid / UID_SCOPE_USER_UID_RANGE;
+		bool seen = false;
+
+		cc->caller_uid = rc_item->caller_uid;
+		cc->user_id = uid_user;
+		cc->hidden_data_app_dirs = rc_item->hidden_data_app_dirs;
+		cc->pkg_ref_offset = rc_item->pkg_ref_offset;
+		cc->pkg_ref_count = rc_item->pkg_ref_count;
+
+		for (u = 0; u < snap->user_count; u++) {
+			if (snap->users[u].user_id == uid_user) {
+				seen = true;
+				break;
+			}
+		}
+		if (!seen && snap->user_count < UID_SCOPE_VFS_MAX_USERS) {
+			snap->users[snap->user_count].user_id = uid_user;
+			snap->user_count++;
+		}
+	}
+
+	kvfree(wire_body);
+
+	uid_scope_vfs_resolve_dirs_and_counts(snap);
+
+	mutex_lock(&uid_scope_write_lock);
+	old = rcu_dereference_protected(uid_scope_vfs_current,
+					lockdep_is_held(&uid_scope_write_lock));
+	snap->generation = uid_scope_vfs_generation + 1;
+	WRITE_ONCE(uid_scope_vfs_generation, snap->generation);
+	rcu_assign_pointer(uid_scope_vfs_current, snap);
+	if (!old)
+		static_branch_enable(&uid_scope_vfs_active_key);
+	mutex_unlock(&uid_scope_write_lock);
+
+	if (old)
+		kvfree_rcu(old, rcu);
+
+	return 0;
+}
+
 static long uid_scope_cmd_get_stats(void __user *user_ptr)
 {
 	struct uid_scope_stats st;
@@ -294,6 +888,49 @@ static long uid_scope_cmd_get_stats(void __user *user_ptr)
 	return 0;
 }
 
+static long uid_scope_cmd_get_vfs_stats(void __user *user_ptr)
+{
+	struct uid_scope_vfs_stats st;
+	struct uid_scope_vfs_snapshot *snap;
+	u64 stat_hits = 0;
+	u64 lookup_hits = 0;
+	u64 readdir_hits = 0;
+	int cpu;
+
+	if (!user_ptr)
+		return -EINVAL;
+
+	for_each_possible_cpu(cpu) {
+		stat_hits += READ_ONCE(per_cpu(uid_scope_vfs_stat_hits, cpu));
+		lookup_hits += READ_ONCE(per_cpu(uid_scope_vfs_lookup_hits, cpu));
+		readdir_hits += READ_ONCE(per_cpu(uid_scope_vfs_readdir_hits, cpu));
+	}
+
+	memset(&st, 0, sizeof(st));
+	st.abi_version = UID_SCOPE_VFS_ABI_VERSION;
+	st.stat_hits = stat_hits;
+	st.lookup_hits = lookup_hits;
+	st.readdir_hits = readdir_hits;
+
+	rcu_read_lock();
+	snap = rcu_dereference(uid_scope_vfs_current);
+	if (snap) {
+		st.active = 1U;
+		st.caller_count = snap->caller_count;
+		st.pkg_count = snap->pkg_count;
+		st.generation = snap->generation;
+	} else {
+		st.active = 0U;
+		st.generation = READ_ONCE(uid_scope_vfs_generation);
+	}
+	rcu_read_unlock();
+
+	if (copy_to_user(user_ptr, &st, sizeof(st)))
+		return -EFAULT;
+
+	return 0;
+}
+
 long uid_scope_try_prctl(int option, unsigned long arg2, unsigned long arg3,
 			 unsigned long arg4, unsigned long arg5)
 {
@@ -320,6 +957,14 @@ long uid_scope_try_prctl(int option, unsigned long arg2, unsigned long arg3,
 		return uid_scope_cmd_clear();
 	case UID_SCOPE_CMD_GET_STATS:
 		return uid_scope_cmd_get_stats((void __user *)arg5);
+	case UID_SCOPE_CMD_GET_FEATURES:
+		if (arg5 != 0)
+			return -EINVAL;
+		return UID_SCOPE_FEAT_PRIORITY_CT | UID_SCOPE_FEAT_VFS_SCOPE;
+	case UID_SCOPE_CMD_SET_VFS_TABLE:
+		return uid_scope_cmd_set_vfs_table((const void __user *)arg5);
+	case UID_SCOPE_CMD_GET_VFS_STATS:
+		return uid_scope_cmd_get_vfs_stats((void __user *)arg5);
 	default:
 		return -EINVAL;
 	}

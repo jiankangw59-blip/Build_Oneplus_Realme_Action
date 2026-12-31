@@ -88,6 +88,9 @@ SYSCALL_DEFINE3(ioprio_set, int, which, int, who, int, ioprio)
 {
 \tswitch (which) {
 \t\tcase IOPRIO_WHO_USER:
+\t\t\tuid = make_kuid(current_user_ns(), who);
+\t\t\tif (!uid_valid(uid))
+\t\t\t\tbreak;
 \t\t\tif (!who)
 \t\t\t\tuser = current_user();
 \t\t\telse
@@ -100,7 +103,6 @@ SYSCALL_DEFINE3(ioprio_set, int, which, int, who, int, ioprio)
 #else
 \t\t\t\tuser = find_user(uid);
 #endif
-
 \t\t\tif (!user)
 \t\t\t\tbreak;
 \t}
@@ -110,14 +112,176 @@ SYSCALL_DEFINE2(ioprio_get, int, which, int, who)
 {
 \tswitch (which) {
 \t\tcase IOPRIO_WHO_USER:
+\t\t\tuid = make_kuid(current_user_ns(), who);
 \t\t\tif (!who)
 \t\t\t\tuser = current_user();
 \t\t\telse
 \t\t\t\tuser = find_user(uid);
-
 \t\t\tif (!user)
 \t\t\t\tbreak;
 \t}
+}
+"""
+
+SAMPLE_STAT_C = """\
+#include <linux/compat.h>
+#include <linux/iversion.h>
+
+int vfs_getattr(const struct path *path, struct kstat *stat,
+\t\tu32 request_mask, unsigned int query_flags)
+{
+\tint retval;
+
+\tif (WARN_ON_ONCE(query_flags & AT_GETATTR_NOSEC))
+\t\treturn -EPERM;
+
+\tretval = security_inode_getattr(path);
+\tif (retval)
+\t\treturn retval;
+\treturn vfs_getattr_nosec(path, stat, request_mask, query_flags);
+}
+"""
+
+SAMPLE_NAMEI_C = """\
+#include <linux/bitops.h>
+#include <linux/init_task.h>
+#include <linux/uaccess.h>
+
+struct dentry *lookup_one_qstr_excl(const struct qstr *name,
+\t\t\t\t    struct dentry *base,
+\t\t\t\t    unsigned int flags)
+{
+\tstruct dentry *dentry = lookup_dcache(name, base, flags);
+\tstruct dentry *old;
+\tstruct inode *dir = base->d_inode;
+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+\tbool found_sus_path = false;
+#endif
+
+\tif (dentry)
+\t\treturn dentry;
+
+\t/* Don't create child dentry for a dead directory. */
+\tif (unlikely(IS_DEADDIR(dir)))
+\t\treturn ERR_PTR(-ENOENT);
+\treturn dentry;
+}
+
+static struct dentry *lookup_fast(struct nameidata *nd)
+{
+\tstruct dentry *dentry, *parent = nd->path.dentry;
+\tint status = 1;
+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+\tbool is_nd_state_lookup_last_and_open_last = 0;
+#endif
+
+\tif (nd->flags & LOOKUP_RCU) {
+\t\tdentry = __d_lookup_rcu(parent, &nd->last, &nd->next_seq);
+\t}
+\treturn dentry;
+}
+
+static struct dentry *__lookup_slow(const struct qstr *name,
+\t\t\t\t    struct dentry *dir,
+\t\t\t\t    unsigned int flags)
+{
+\tstruct dentry *dentry;
+\tstruct inode *inode = dir->d_inode;
+
+\t/* Don't go there if it's already dead */
+\tif (unlikely(IS_DEADDIR(inode)))
+\t\treturn ERR_PTR(-ENOENT);
+\treturn dentry;
+}
+
+static struct dentry *lookup_open(struct nameidata *nd, struct file *file,
+\t\t\t\t  const struct open_flags *op,
+\t\t\t\t  bool got_write)
+{
+\tstruct dentry *dir = nd->path.dentry;
+\tstruct inode *dir_inode = dir->d_inode;
+\tint open_flag = op->open_flag;
+
+\tif (unlikely(IS_DEADDIR(dir_inode)))
+\t\treturn ERR_PTR(-ENOENT);
+\treturn NULL;
+}
+"""
+
+SAMPLE_READDIR_C = """\
+#include <linux/uaccess.h>
+#include <asm/unaligned.h>
+
+struct readdir_callback {
+\tstruct dir_context ctx;
+\tint result;
+};
+static bool fillonedir(struct dir_context *ctx, const char *name, int namlen, loff_t offset, u64 ino, unsigned int d_type)
+{
+\tbuf->result++;
+\treturn true;
+}
+SYSCALL_DEFINE3(old_readdir, unsigned int, fd, void __user *, dirent, unsigned int, count)
+{
+\terror = iterate_dir(f.file, &buf.ctx);
+\treturn error;
+}
+
+struct getdents_callback {
+\tstruct dir_context ctx;
+};
+static bool filldir(struct dir_context *ctx, const char *name, int namlen, loff_t offset, u64 ino, unsigned int d_type)
+{
+\tdirent = buf->current_dir;
+\treturn true;
+}
+SYSCALL_DEFINE3(getdents, unsigned int, fd, void __user *, dirent, unsigned int, count)
+{
+\terror = iterate_dir(f.file, &buf.ctx);
+\treturn error;
+}
+
+struct getdents_callback64 {
+\tstruct dir_context ctx;
+};
+static bool filldir64(struct dir_context *ctx, const char *name, int namlen, loff_t offset, u64 ino, unsigned int d_type)
+{
+\tdirent = buf->current_dir;
+\treturn true;
+}
+SYSCALL_DEFINE3(getdents64, unsigned int, fd, void __user *, dirent, unsigned int, count)
+{
+\terror = iterate_dir(f.file, &buf.ctx);
+\treturn error;
+}
+
+struct compat_readdir_callback {
+\tstruct dir_context ctx;
+\tint result;
+};
+static bool compat_fillonedir(struct dir_context *ctx, const char *name, int namlen, loff_t offset, u64 ino, unsigned int d_type)
+{
+\tbuf->result++;
+\treturn true;
+}
+COMPAT_SYSCALL_DEFINE3(old_readdir, unsigned int, fd, void __user *, dirent, unsigned int, count)
+{
+\terror = iterate_dir(f.file, &buf.ctx);
+\treturn error;
+}
+
+struct compat_getdents_callback {
+\tstruct dir_context ctx;
+};
+static bool compat_filldir(struct dir_context *ctx, const char *name, int namlen, loff_t offset, u64 ino, unsigned int d_type)
+{
+\tdirent = buf->current_dir;
+\treturn true;
+}
+COMPAT_SYSCALL_DEFINE3(getdents, unsigned int, fd, void __user *, dirent, unsigned int, count)
+{
+\terror = iterate_dir(f.file, &buf.ctx);
+\treturn error;
 }
 """
 
@@ -126,10 +290,14 @@ def make_fake_kernel(root: Path) -> None:
     (root / "Makefile").write_text("VERSION = 6\nPATCHLEVEL = 6\n", encoding="utf-8")
     (root / "kernel").mkdir(parents=True)
     (root / "block").mkdir(parents=True)
+    (root / "fs").mkdir(parents=True)
     (root / "include" / "linux").mkdir(parents=True)
     (root / "kernel" / "Makefile").write_text("obj-y += sys.o\n", encoding="utf-8")
     (root / "kernel" / "sys.c").write_text(SAMPLE_SYS_C, encoding="utf-8")
     (root / "block" / "ioprio.c").write_text(SAMPLE_IOPRIO_C, encoding="utf-8")
+    (root / "fs" / "stat.c").write_text(SAMPLE_STAT_C, encoding="utf-8")
+    (root / "fs" / "namei.c").write_text(SAMPLE_NAMEI_C, encoding="utf-8")
+    (root / "fs" / "readdir.c").write_text(SAMPLE_READDIR_C, encoding="utf-8")
 
 
 class UidScopeInstallTest(unittest.TestCase):
@@ -146,22 +314,24 @@ class UidScopeInstallTest(unittest.TestCase):
 
             sys_text = (kernel / "kernel" / "sys.c").read_text(encoding="utf-8")
             ioprio_text = (kernel / "block" / "ioprio.c").read_text(encoding="utf-8")
+            stat_text = (kernel / "fs" / "stat.c").read_text(encoding="utf-8")
+            namei_text = (kernel / "fs" / "namei.c").read_text(encoding="utf-8")
+            readdir_text = (kernel / "fs" / "readdir.c").read_text(encoding="utf-8")
             kbuild_text = (kernel / "kernel" / "Makefile").read_text(encoding="utf-8")
 
             self.assertEqual(sys_text.count("uid_scope_try_prctl("), 1)
             self.assertEqual(sys_text.count("zfb_try_prctl("), 1)
             self.assertEqual(sys_text.count("uid = uid_scope_filter_uid(cred->uid, uid);"), 2)
-            self.assertEqual(sys_text.count(uid_scope_installer.SYS_FIND_USER_HOOK), 2)
-            self.assertEqual(ioprio_text.count("uid_scope_is_hidden(current_uid(), uid)"), 2)
-            self.assertEqual(ioprio_text.count(uid_scope_installer.IOPRIO_USER_HOOK), 2)
+            self.assertEqual(ioprio_text.count("uid = uid_scope_filter_uid(current_uid(), uid);"), 2)
             self.assertLess(
-                sys_text.index("uid = uid_scope_filter_uid(cred->uid, uid);"),
-                sys_text.index("user = find_user(uid);"),
+                ioprio_text.index("uid = uid_scope_filter_uid(current_uid(), uid);"),
+                ioprio_text.index("user = find_user(uid);"),
             )
-            self.assertLess(
-                ioprio_text.index("if (!user)\n\t\t\t\tbreak;\n"),
-                ioprio_text.index("uid_scope_is_hidden(current_uid(), uid)"),
-            )
+            self.assertEqual(stat_text.count("uid_scope_adjust_getattr(path, stat);"), 1)
+            self.assertEqual(namei_text.count("uid_scope_should_hide_child("), 4)
+            self.assertEqual(readdir_text.count("struct inode *uid_scope_dir;"), 5)
+            self.assertEqual(readdir_text.count("uid_scope_is_watched_dir("), 5)
+            self.assertEqual(readdir_text.count("uid_scope_should_hide_name("), 5)
             self.assertIn("obj-y += uid_scope_core.o", kbuild_text)
             self.assertIn("obj-y += zfb_core.o", kbuild_text)
             self.assertTrue((kernel / "include" / "linux" / "uid_scope.h").is_file())
