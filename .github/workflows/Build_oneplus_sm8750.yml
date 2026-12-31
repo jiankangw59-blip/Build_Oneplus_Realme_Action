@@ -960,6 +960,9 @@ jobs:
             --kernel kernel_workspace/common \
             --bakasu kernel_workspace/KernelSU \
             --report kernel_workspace/preflash
+          python3 .github/scripts/bakasu_supercall_guard.py apply \
+            --bakasu kernel_workspace/KernelSU \
+            --report kernel_workspace/preflash
 
       - name: Audit native credential lifecycle boundaries
         if: ${{ env.ENABLE_SUSFS == 'true' }}
@@ -1273,12 +1276,15 @@ jobs:
               security/selinux/selinuxfs.o security/selinux/status.o security/selinux/ss/services.o \
               security/selinux/hooks.o security/selinux/hooks.i \
               drivers/kernelsu/selinux/rules.o drivers/kernelsu/feature/selinux_hide.o \
+              drivers/kernelsu/supercall/supercall.o drivers/kernelsu/supercall/supercall.i \
               fs/susfs.o fs/susfs.i \
               security/selinux/selinuxfs.i security/selinux/status.i security/selinux/ss/services.i \
               drivers/kernelsu/selinux/rules.i drivers/kernelsu/feature/selinux_hide.i
             python3 "$WORKDIR/.github/scripts/audit_selinux_attr.py" \
               --kernel . --bakasu ../KernelSU --report ../preflash
             python3 "$WORKDIR/.github/scripts/selinux_seqno.py" verify \
+              --kernel . --report ../preflash --objdump "$CLANG_DIR/llvm-objdump"
+            python3 "$WORKDIR/.github/scripts/bakasu_supercall_guard.py" verify \
               --kernel . --report ../preflash --objdump "$CLANG_DIR/llvm-objdump"
             python3 "$WORKDIR/scripts/test_selinux_ids.py" \
               --clang "$CLANG_DIR/clang" --lld "$CLANG_DIR/ld.lld" \

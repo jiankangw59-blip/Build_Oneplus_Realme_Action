@@ -88,6 +88,86 @@ struct selinux_policy_user_ids_legacy_prefix {
 """ + marker, 1)
     services = replace_function(services, "security_parse_user_context", body)
 
+    # Project the remaining selinuxfs user-query operations (/validatetrans,
+    # /create, /relabel, /member, /user) onto the immutable backup snapshot.
+    user_ops_src = Path(__file__).with_name("selinux_user_ops_projected.c").read_text(encoding="utf-8")
+    sid_ops_helpers, user_sids_helper = user_ops_src.split("/* SPLIT_USER_SIDS */\n", 1)
+
+    vt_body = function(services, "security_compute_validatetrans")
+    vt_fwd = """#ifdef CONFIG_KSU_SUSFS
+static int security_compute_validatetrans_user_projected(
+	struct selinux_policy *live, struct selinux_policy *snapshot,
+	u32 oldsid, u32 newsid, u32 tasksid, u16 orig_tclass);
+#endif
+
+"""
+    services = services.replace(vt_body, vt_fwd + vt_body, 1)
+    vt_body = function(services, "security_compute_validatetrans")
+    vt_marker = "\tpolicy = rcu_dereference(selinux_state.policy);"
+    require(vt_body.count(vt_marker) == 1, "security_compute_validatetrans policy fetch changed")
+    vt_body = vt_body.replace(vt_marker, vt_marker + """
+#ifdef CONFIG_KSU_SUSFS
+	if (user) {
+		struct selinux_policy *snapshot = security_user_query_policy();
+
+		if (snapshot) {
+			rc = security_compute_validatetrans_user_projected(
+				policy, snapshot, oldsid, newsid, tasksid, orig_tclass);
+			goto out;
+		}
+	}
+#endif""", 1)
+    services = replace_function(services, "security_compute_validatetrans", vt_body)
+
+    csid_body = function(services, "security_compute_sid")
+    services = services.replace(
+        csid_body,
+        "#ifdef CONFIG_KSU_SUSFS\n" + sid_ops_helpers + "#endif\n\n" + csid_body,
+        1,
+    )
+    csid_body = function(services, "security_compute_sid")
+    csid_marker = "\tpolicy = rcu_dereference(selinux_state.policy);"
+    require(csid_body.count(csid_marker) == 1, "security_compute_sid policy fetch changed")
+    csid_body = csid_body.replace(csid_marker, csid_marker + """
+#ifdef CONFIG_KSU_SUSFS
+	if (!kern) {
+		struct selinux_policy *snapshot = security_user_query_policy();
+
+		if (snapshot) {
+			rc = security_compute_sid_user_projected(policy, snapshot,
+				ssid, tsid, orig_tclass, specified, objname, out_sid);
+			if (rc == -ESTALE) {
+				rcu_read_unlock();
+				goto retry;
+			}
+			goto out_unlock;
+		}
+	}
+#endif""", 1)
+    services = replace_function(services, "security_compute_sid", csid_body)
+
+    usid_body = function(services, "security_get_user_sids")
+    services = services.replace(
+        usid_body,
+        "#ifdef CONFIG_KSU_SUSFS\n" + user_sids_helper + "#endif\n\n" + usid_body,
+        1,
+    )
+    usid_body = function(services, "security_get_user_sids")
+    usid_marker = "\tif (!selinux_initialized())\n\t\treturn 0;"
+    require(usid_body.count(usid_marker) == 1, "security_get_user_sids init guard changed")
+    usid_body = usid_body.replace(usid_marker, usid_marker + """
+
+#ifdef CONFIG_KSU_SUSFS
+	{
+		struct selinux_policy *snapshot = security_user_query_policy();
+
+		if (snapshot)
+			return security_get_user_sids_projected(snapshot, fromsid,
+								username, sids, nel);
+	}
+#endif""", 1)
+    services = replace_function(services, "security_get_user_sids", usid_body)
+
     # Full loads revalidate; native boolean updates preserve the entire ID schema.
     for name in ("selinux_policy_commit", "security_set_bools"):
         body = function(services, name)
@@ -188,10 +268,19 @@ def verify(kernel, report, objdump, function, function_code, object_code, requir
             "ID/schema mismatch has no canonical fallback")
     require("security_user_translate_decision(" in function(compiled, "security_compute_av_user_mapped"),
             "The fallback assumes unchanged class/permission indices")
+    require("security_compute_validatetrans_user_projected(" in function(compiled, "security_compute_validatetrans"),
+            "Compiled validatetrans lost user-query projection")
+    require("security_compute_sid_user_projected(" in function(compiled, "security_compute_sid"),
+            "Compiled compute_sid lost user-query projection")
+    require("security_get_user_sids_projected(" in function(compiled, "security_get_user_sids"),
+            "Compiled get_user_sids lost user-query projection")
     obj = object_code(objdump, kernel / "out/security/selinux/ss/services.o")
     for name in ("security_prepare_user_policy", "security_prepare_user_policy_reuse", "security_user_policy_ids_match",
                  "security_user_ids_compatible", "security_compute_av_user_mapped",
-                 "security_compute_av_user_ids", "string_to_context_struct_user_ids"):
+                 "security_compute_av_user_ids", "string_to_context_struct_user_ids",
+                 "security_compute_validatetrans_user_projected",
+                 "security_compute_sid_user_projected",
+                 "security_get_user_sids_projected"):
         calls = function_code(obj, name)
         (report / (name + ".disasm")).write_text(calls)
-    print("Policy-bound ID proof, direct decisions and canonical fallback gates passed")
+    print("Policy-bound ID proof, direct decisions, canonical fallback and user-ops projection gates passed")
