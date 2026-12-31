@@ -155,8 +155,8 @@ class UidScopeInstallTest(unittest.TestCase):
             self.assertEqual(ioprio_text.count("uid_scope_is_hidden(current_uid(), uid)"), 2)
             self.assertEqual(ioprio_text.count(uid_scope_installer.IOPRIO_USER_HOOK), 2)
             self.assertLess(
-                sys_text.index("user = find_user(uid);"),
                 sys_text.index("uid_scope_is_hidden(cred->uid, uid)"),
+                sys_text.index("user = find_user(uid);"),
             )
             self.assertLess(
                 ioprio_text.index("if (!user)\n\t\t\t\tbreak;\n"),
