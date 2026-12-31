@@ -345,9 +345,27 @@ static void release_game_samples(struct game_sample *samples, unsigned int count
 		put_task_struct(samples[--count].task);
 }
 
+#if IS_ENABLED(CONFIG_HMBIRD_SCHED)
+extern int hmbird_register_state_cb(void (*cb)(bool active));
+extern void hmbird_fp_tag_task(struct task_struct *p, bool critical);
+#else
+static inline void hmbird_fp_tag_task(struct task_struct *p, bool critical) {}
+#endif
+static atomic_t hmbird_active = ATOMIC_INIT(0);
+
+static inline bool aff_fengchi_owns_game(void)
+{
+	return IS_ENABLED(CONFIG_HMBIRD_SCHED) && atomic_read(&hmbird_active) != 0;
+}
+
 static void stop_game(void)
 {
+	unsigned int i;
+
 	cancel_delayed_work(&game_work);
+	for (i = 0; i < ARRAY_SIZE(game_rank); i++)
+		if (game_rank[i])
+			hmbird_fp_tag_task(game_rank[i], false);
 	release_game_samples(game_samples, game_count);
 	if (game_leader)
 		put_task_struct(game_leader);
@@ -360,16 +378,6 @@ static void stop_game(void)
 	game_passes = 0;
 	game_sampling = false;
 	game_finalized = false;
-}
-
-#if IS_ENABLED(CONFIG_HMBIRD_SCHED)
-extern int hmbird_register_state_cb(void (*cb)(bool active));
-#endif
-static atomic_t hmbird_active = ATOMIC_INIT(0);
-
-static inline bool aff_fengchi_owns_game(void)
-{
-	return IS_ENABLED(CONFIG_HMBIRD_SCHED) && atomic_read(&hmbird_active) != 0;
 }
 
 static void start_game(struct task_struct *task, const char *process)
@@ -617,10 +625,14 @@ static void sample_game(struct work_struct *work)
 		memcpy(previous, game_rank, sizeof(previous));
 		memcpy(game_rank, next_rank, sizeof(game_rank));
 		for (j = 0; j < ARRAY_SIZE(game_rank); j++) {
-			if (previous[j] && previous[j] != game_rank[j])
+			if (previous[j] && previous[j] != game_rank[j]) {
+				hmbird_fp_tag_task(previous[j], false);
 				apply_task(previous[j], NULL, scene->foreground);
-			if (game_rank[j] && previous[j] != game_rank[j])
+			}
+			if (game_rank[j] && previous[j] != game_rank[j]) {
+				hmbird_fp_tag_task(game_rank[j], true);
 				apply_task(game_rank[j], NULL, scene->foreground);
+			}
 		}
 	}
 	release_game_samples(game_samples, game_count);

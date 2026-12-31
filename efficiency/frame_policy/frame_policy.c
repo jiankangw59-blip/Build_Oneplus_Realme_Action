@@ -720,6 +720,64 @@ static void reset_fas_feedback(void)
 	fas_last_adjustment = 0;
 }
 
+#if IS_ENABLED(CONFIG_HMBIRD_SCHED)
+extern int hmbird_register_state_cb(void (*cb)(bool active));
+#endif
+#if IS_ENABLED(CONFIG_HMBIRD_SCHED) && !IS_ENABLED(CONFIG_FRAME_POLICY_KUNIT_TEST)
+extern int hmbird_fp_acquire(void);
+extern void hmbird_fp_release(void);
+extern void hmbird_fp_update_fps(unsigned int fps);
+extern bool hmbird_fp_is_owned(void);
+#else
+static inline int hmbird_fp_acquire(void) { return -ENODEV; }
+static inline void hmbird_fp_release(void) {}
+static inline void hmbird_fp_update_fps(unsigned int fps) {}
+static inline bool hmbird_fp_is_owned(void) { return false; }
+#endif
+static atomic_t hmbird_active = ATOMIC_INIT(0);
+static bool fp_hmbird_held;
+static unsigned int fp_hmbird_fps;
+static unsigned int walt_retry_count;
+static void walt_retry_workfn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(walt_retry_work, walt_retry_workfn);
+
+static inline bool fp_fengchi_owns_game(void)
+{
+	return IS_ENABLED(CONFIG_HMBIRD_SCHED) && atomic_read(&hmbird_active) != 0;
+}
+
+static void fp_hmbird_enter(void)
+{
+	if (!IS_ENABLED(CONFIG_HMBIRD_SCHED) || observe_only() || fp_fengchi_owns_game())
+		return;
+	if (!fp_hmbird_held && !hmbird_fp_acquire()) {
+		fp_hmbird_held = true;
+		fp_hmbird_fps = 0;
+	}
+}
+
+static void fp_hmbird_leave(void)
+{
+	if (!fp_hmbird_held)
+		return;
+	fp_hmbird_held = false;
+	fp_hmbird_fps = 0;
+	hmbird_fp_release();
+}
+
+static void fp_hmbird_sync_fps(unsigned int fps)
+{
+	if (!fp_hmbird_held || fp_hmbird_fps == fps)
+		return;
+	if (!hmbird_fp_is_owned()) {
+		fp_hmbird_held = false;
+		fp_hmbird_fps = 0;
+		return;
+	}
+	fp_hmbird_fps = fps;
+	hmbird_fp_update_fps(fps);
+}
+
 static void stop_game(void)
 {
 	unsigned long flags;
@@ -787,6 +845,7 @@ static void stop_game(void)
 		WRITE_ONCE(target, NULL);
 		put_task_struct(old_target);
 	}
+	fp_hmbird_leave();
 }
 
 static struct task_struct *find_game(const char *package)
@@ -1340,6 +1399,7 @@ static int start_game(void)
 	error = register_game_frame_hooks();
 	if (!error) {
 		registered = true;
+		fp_hmbird_enter();
 		return 0;
 	}
 fail:
@@ -1381,19 +1441,6 @@ static void scene_feedback_changed(u64 epoch)
 	if (epoch == READ_ONCE(scene_activity_epoch) && READ_ONCE(scene_active) &&
 	    READ_ONCE(scene_feedback_sampling))
 		irq_work_queue(&scene_irq_work);
-}
-
-#if IS_ENABLED(CONFIG_HMBIRD_SCHED)
-extern int hmbird_register_state_cb(void (*cb)(bool active));
-#endif
-static atomic_t hmbird_active = ATOMIC_INIT(0);
-static unsigned int walt_retry_count;
-static void walt_retry_workfn(struct work_struct *work);
-static DECLARE_DELAYED_WORK(walt_retry_work, walt_retry_workfn);
-
-static inline bool fp_fengchi_owns_game(void)
-{
-	return IS_ENABLED(CONFIG_HMBIRD_SCHED) && atomic_read(&hmbird_active) != 0;
 }
 
 static bool gpu_aux_allowed(void)
@@ -2325,6 +2372,10 @@ static bool run_fas_batch(const struct fp_fas_event *events, unsigned int count,
 		state->effective_mfps = fp_fas_effective_rate_margin(&state->feedback,
 							     event->fps, event->margin_mfps);
 		state->last_adjustment = fp_fas_proportional(event->interval_ns, state->effective_mfps);
+		if (event->janked && state->last_adjustment > 0 &&
+		    event->interval_ns <= 1000000000ULL &&
+		    div_u64(event->interval_ns * state->effective_mfps, 1000) > 1500000000ULL)
+			state->last_adjustment += state->last_adjustment >> 1;
 		if (event->janked)
 			state->util_valid = false;
 		for (i = 0; i < cpu_count; i++)
@@ -2463,9 +2514,11 @@ static void apply_frame(struct work_struct *work)
 	}
 	if (!warm) {
 		/* Unknown or warming cadence owns no frequency votes. */
+		fp_hmbird_sync_fps(0);
 		remove_requests();
 		goto arm;
 	}
+	fp_hmbird_sync_fps(active_fps);
 	if (event_count) {
 		if (real_count)
 			sample_fas_tasks(now);
@@ -3272,7 +3325,7 @@ static int format_policy_status(char *status, size_t capacity, const struct sab_
 		"features=cpu,scene_pmu,game_frames,game_frames_binder,gpu,gpu_file_credentials,game_relations,fps_per_game,"
 		"scene_table,scene_activity,scene_aux,fas_common_p,fas_tuning,fas_task_util,fas_util_limit_v1,"
 		"scene_feedback_safe_v1,fengchi_handoff\n"
-		"fengchi_game_handoff=%u\nhmbird_active=%u\n"
+		"fengchi_game_handoff=%u\nhmbird_active=%u\nhmbird_fp_active=%u\n"
 		"game_pid=%d\nprobe=%u\ngeneration=%llu\napplied_generation=%llu\n"
 		"frames=%llu\nselected_frames=%llu\nframe_errors=%llu\nlevel=%u\n"
 		"qualified_fps=%u\n"
@@ -3313,6 +3366,7 @@ static int format_policy_status(char *status, size_t capacity, const struct sab_
 		scene_active ? "scene" : "idle",
 		foreground, fp_fengchi_owns_game() ? 1U : 0U,
 		atomic_read(&hmbird_active) ? 1U : 0U,
+		hmbird_fp_is_owned() ? 1U : 0U,
 		target ? task_pid_nr(target) : 0, registered, epoch,
 		applied_generation, frames, used, errors, level, fps,
 		fas_steps, fas_late_steps, overflows, fas_effective_mfps, fas_last_adjustment,

@@ -28,10 +28,18 @@
  	if (heartbeat) {
  		heartbeat = 0;
  		WRITE_ONCE(next_hb, jiffies + HEARTBEAT_TIMEOUT);
-@@ -3585,6 +3586,62 @@
+@@ -3585,17 +3586,89 @@
  	cpu_hotplug_enable();
  }
  
++enum hmbird_owner_type {
++	HMBIRD_OWNER_NONE = 0,
++	HMBIRD_OWNER_FP = 1,
++	HMBIRD_OWNER_OEM = 2,
++};
++
++static atomic_t hmbird_owner = ATOMIC_INIT(HMBIRD_OWNER_NONE);
++
 +#define HMBIRD_MAX_STATE_CBS 4
 +static DEFINE_SPINLOCK(hmbird_state_cb_lock);
 +static void (*hmbird_state_cbs[HMBIRD_MAX_STATE_CBS])(bool active);
@@ -90,18 +98,196 @@
 +
  static void scheduler_switch_done(bool final_state)
  {
++	bool oem_owned;
++
  	/* set scx_enable again, switch may fail. */
-@@ -3596,6 +3653,8 @@
+ 	scx_enable = final_state;
+ 	/* reset heartbeat*/
+ 	WRITE_ONCE(next_hb, jiffies + HEARTBEAT_TIMEOUT);
+ 
+-	if (final_state)
++	if (!final_state)
++		atomic_set(&hmbird_owner, HMBIRD_OWNER_NONE);
++
++	oem_owned = final_state && (atomic_read(&hmbird_owner) == HMBIRD_OWNER_OEM);
++	if (oem_owned)
  		hb_timer_start();
  	else
  		hb_timer_exit();
 +
-+	hmbird_notify_state_cbs(final_state);
++	hmbird_notify_state_cbs(oem_owned);
  }
  
  /**
+@@ -3744,7 +3817,7 @@
+ 		policy = cpufreq_cpu_get(cpu);
+ 		if (!policy)
+ 			continue;
+-		if (cpu != policy->cpu)
++		if (cpu != policy->cpu || !saved_gov[cpu][0])
+ 			goto put;
+ 		down_write(&policy->rwsem);
+ 		WARN_ON(store_scaling_governor(policy,
+@@ -4053,6 +4126,148 @@
+ 		return bpf_hmbird_reg(NULL);
+ 	else
+ 		return bpf_hmbird_unreg(NULL);
++}
++
++extern void sched_ravg_window_change(int frame_per_sec);
++
++static void hmbird_fp_reset_yield(void)
++{
++	int cpu;
++	unsigned long flags;
++
++	yield_opt_params.enable = 0;
++	for_each_possible_cpu(cpu) {
++		struct sched_yield_state *ys = &per_cpu(ystate, cpu);
++
++		raw_spin_lock_irqsave(&ys->lock, flags);
++		ys->last_yield_time = 0;
++		ys->last_update_time = 0;
++		ys->sleep_end = 0;
++		ys->yield_cnt = 0;
++		ys->yield_cnt_after_sleep = 0;
++		ys->sleep = MIN_YIELD_SLEEP;
++		ys->sleep_times = 0;
++		raw_spin_unlock_irqrestore(&ys->lock, flags);
++	}
++}
++
++int hmbird_oem_ctrl(bool enable)
++{
++	int ret;
++
++	if (enable) {
++		int prev = atomic_xchg(&hmbird_owner, HMBIRD_OWNER_OEM);
++
++		if (prev == HMBIRD_OWNER_FP && hmbird_enabled()) {
++			/* Seamlessly promote FP-owned HMBIRD to OEM ownership. */
++			WRITE_ONCE(next_hb, jiffies + HEARTBEAT_TIMEOUT);
++			hb_timer_start();
++			hmbird_notify_state_cbs(true);
++			return 0;
++		}
++		ret = hmbird_ctrl(true);
++		if (ret && !hmbird_enabled())
++			atomic_cmpxchg(&hmbird_owner, HMBIRD_OWNER_OEM, HMBIRD_OWNER_NONE);
++		return ret;
++	}
++
++	atomic_set(&hmbird_owner, HMBIRD_OWNER_NONE);
++	return hmbird_ctrl(false);
++}
++
++int hmbird_fp_acquire(void)
++{
++	int ret;
++
++	if (atomic_read(&hmbird_owner) == HMBIRD_OWNER_OEM)
++		return -EBUSY;
++	if (atomic_read(&hmbird_owner) == HMBIRD_OWNER_FP && hmbird_enabled())
++		return 0;
++	if (atomic_cmpxchg(&hmbird_owner, HMBIRD_OWNER_NONE, HMBIRD_OWNER_FP) !=
++	    HMBIRD_OWNER_NONE)
++		return -EBUSY;
++
++	WRITE_ONCE(sw_type, HMBIRD_SWITCH_PROC);
++	ret = hmbird_ctrl(true);
++	if (ret) {
++		atomic_cmpxchg(&hmbird_owner, HMBIRD_OWNER_FP, HMBIRD_OWNER_NONE);
++		return ret;
++	}
++	if (atomic_read(&hmbird_owner) == HMBIRD_OWNER_FP) {
++		WRITE_ONCE(partial_enable, 1);
++		slim_walt_enable(1);
++		WRITE_ONCE(slim_walt_ctrl, 1);
++	}
++	return 0;
++}
++
++void hmbird_fp_release(void)
++{
++	if (atomic_read(&hmbird_owner) != HMBIRD_OWNER_FP)
++		return;
++	hmbird_fp_reset_yield();
++	WRITE_ONCE(partial_enable, 0);
++	slim_walt_enable(0);
++	WRITE_ONCE(slim_walt_ctrl, 0);
++	sched_ravg_window_frame_per_sec = 125;
++	sched_ravg_window_change(125);
++	if (atomic_cmpxchg(&hmbird_owner, HMBIRD_OWNER_FP, HMBIRD_OWNER_NONE) !=
++	    HMBIRD_OWNER_FP)
++		return;
++	WRITE_ONCE(sw_type, HMBIRD_SWITCH_PROC);
++	hmbird_ctrl(false);
++}
++
++void hmbird_fp_update_fps(unsigned int fps)
++{
++	int cpu;
++	unsigned long flags;
++
++	if (atomic_read(&hmbird_owner) != HMBIRD_OWNER_FP || !hmbird_enabled())
++		return;
++	if (fps < 30 || fps > 240) {
++		hmbird_fp_reset_yield();
++		sched_ravg_window_frame_per_sec = 125;
++		sched_ravg_window_change(125);
++		return;
++	}
++	sched_ravg_window_frame_per_sec = fps;
++	sched_ravg_window_change(fps);
++	yield_opt_params.frame_time_ns = NSEC_PER_SEC / fps;
++	yield_opt_params.frame_per_sec = fps;
++	yield_opt_params.yield_headroom = 10;
++	yield_opt_params.enable = 1;
++	for_each_possible_cpu(cpu) {
++		struct sched_yield_state *ys = &per_cpu(ystate, cpu);
++
++		raw_spin_lock_irqsave(&ys->lock, flags);
++		ys->last_yield_time = 0;
++		ys->last_update_time = 0;
++		ys->sleep_end = 0;
++		ys->yield_cnt = 0;
++		ys->yield_cnt_after_sleep = 0;
++		ys->sleep = MIN_YIELD_SLEEP;
++		ys->sleep_times = 0;
++		raw_spin_unlock_irqrestore(&ys->lock, flags);
++	}
++}
++
++void hmbird_fp_tag_task(struct task_struct *p, bool critical)
++{
++	if (!p)
++		return;
++	if (critical) {
++		if (atomic_read(&hmbird_owner) == HMBIRD_OWNER_FP &&
++		    !hmbird_get_dsq_id(p))
++			hmbird_set_dsq_id(p, SCHED_PROP_DEADLINE_LEVEL1);
++	} else if (hmbird_get_dsq_id(p) == SCHED_PROP_DEADLINE_LEVEL1) {
++		hmbird_set_dsq_id(p, 0);
++	}
++}
++
++bool hmbird_fp_is_owned(void)
++{
++	return atomic_read(&hmbird_owner) == HMBIRD_OWNER_FP && hmbird_enabled();
+ }
+ 
+ void set_cpu_isomask(int cpu, cpumask_var_t *mask)
 --- a/kernel/sched/hmbird/hmbird_sched_proc.c
 +++ b/kernel/sched/hmbird/hmbird_sched_proc.c
+@@ -147,7 +147,7 @@
+ 		return -EFAULT;
+ 
+ 	WRITE_ONCE(sw_type, HMBIRD_SWITCH_PROC);
+-	if (hmbird_ctrl(*pval))
++	if (hmbird_oem_ctrl(*pval))
+ 		return -EFAULT;
+ 
+ 	return count;
 @@ -185,11 +185,15 @@
  			const char __user *buf, size_t count, loff_t *ppos)
  {
@@ -160,3 +346,12 @@
  	cpufreq_update_util(cpu_rq(0), HMBIRD_CPUFREQ_WINDOW_ROLLOVER);
  	spin_lock_irqsave(&new_sched_ravg_window_lock, flags);
  	if (unlikely(new_hmbird_sched_ravg_window != hmbird_sched_ravg_window)) {
+--- a/kernel/sched/hmbird/slim.h
++++ b/kernel/sched/hmbird/slim.h
+@@ -52,5 +52,6 @@
+ 
+ #define MAX_GOV_LEN     (16)
+ extern char saved_gov[NR_CPUS][MAX_GOV_LEN];
++int hmbird_oem_ctrl(bool enable);
+ 
+ #endif
