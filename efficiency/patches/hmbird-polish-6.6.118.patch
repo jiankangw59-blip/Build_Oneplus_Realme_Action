@@ -314,7 +314,7 @@ index 86f9fd0..5d90e59 100644
 +		    (pipeline || !(get_top_task_prop(p) & PIPELINE_TASK_TOP_BIT)))
 +			hmbird_set_dsq_id(p, 0);
 +	}
-+	task_rq_unlock(rq, &rf);
++	task_rq_unlock(rq, p, &rf);
 +}
 +
 +void hmbird_fp_tag_task(struct task_struct *p, bool critical)
