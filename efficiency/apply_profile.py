@@ -147,8 +147,8 @@ def configure(kernel, profile="baseline"):
         # without depending on a bootloader argument.
         run(["scripts/config", "--file", str(defconfig), "--enable", "KUNIT_DEFAULT_ENABLED"], kernel)
     if "le9uo" in stage2_profiles(profile):
-        # A soft 5% clean-cache floor; avoid upstream's two hard 15% floors.
-        for name, value in [("ANON_MIN_RATIO", 0), ("CLEAN_LOW_RATIO", 5), ("CLEAN_MIN_RATIO", 0)]:
+        # Soft 10% clean-cache floor for 16GB devices to curb file workingset refaults.
+        for name, value in [("ANON_MIN_RATIO", 0), ("CLEAN_LOW_RATIO", 10), ("CLEAN_MIN_RATIO", 0)]:
             run(["scripts/config", "--file", str(defconfig), "--set-val", name, str(value)], kernel)
     if "kcompressd" in stage2_profiles(profile):
         # Match the accepted native-ZRAM baseline; this is not a ZSWAP port.
@@ -185,7 +185,7 @@ def verify(kernel, report, profile="baseline"):
                  "CONFIG_HZ_1000=y", "CONFIG_REKERNEL=m", "CONFIG_REKERNEL_LEGACY_NETLINK=y"]
     selected = [line for line in forbidden if line in actual]
     if "le9uo" in stage2_profiles(profile):
-        for line in ["CONFIG_ANON_MIN_RATIO=0", "CONFIG_CLEAN_LOW_RATIO=5", "CONFIG_CLEAN_MIN_RATIO=0"]:
+        for line in ["CONFIG_ANON_MIN_RATIO=0", "CONFIG_CLEAN_LOW_RATIO=10", "CONFIG_CLEAN_MIN_RATIO=0"]:
             if line not in actual:
                 missing.append(line)
         vmscan = (kernel / "mm/vmscan.c").read_text(encoding="utf-8")

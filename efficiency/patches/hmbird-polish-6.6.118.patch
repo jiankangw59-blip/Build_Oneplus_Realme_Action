@@ -128,7 +128,7 @@
  			goto put;
  		down_write(&policy->rwsem);
  		WARN_ON(store_scaling_governor(policy,
-@@ -4053,6 +4126,148 @@
+@@ -4053,6 +4126,158 @@
  		return bpf_hmbird_reg(NULL);
  	else
  		return bpf_hmbird_unreg(NULL);
@@ -166,6 +166,7 @@
 +
 +		if (prev == HMBIRD_OWNER_FP && hmbird_enabled()) {
 +			/* Seamlessly promote FP-owned HMBIRD to OEM ownership. */
++			WRITE_ONCE(highres_tick_ctrl, 0);
 +			WRITE_ONCE(next_hb, jiffies + HEARTBEAT_TIMEOUT);
 +			hb_timer_start();
 +			hmbird_notify_state_cbs(true);
@@ -212,6 +213,7 @@
 +	if (atomic_read(&hmbird_owner) != HMBIRD_OWNER_FP)
 +		return;
 +	hmbird_fp_reset_yield();
++	WRITE_ONCE(highres_tick_ctrl, 0);
 +	WRITE_ONCE(partial_enable, 0);
 +	slim_walt_enable(0);
 +	WRITE_ONCE(slim_walt_ctrl, 0);
@@ -233,10 +235,12 @@
 +		return;
 +	if (fps < 30 || fps > 240) {
 +		hmbird_fp_reset_yield();
++		WRITE_ONCE(highres_tick_ctrl, 0);
 +		sched_ravg_window_frame_per_sec = 125;
 +		sched_ravg_window_change(125);
 +		return;
 +	}
++	WRITE_ONCE(highres_tick_ctrl, fps >= 90 ? 1 : 0);
 +	sched_ravg_window_frame_per_sec = fps;
 +	sched_ravg_window_change(fps);
 +	yield_opt_params.frame_time_ns = NSEC_PER_SEC / fps;
@@ -263,11 +267,17 @@
 +	if (!p)
 +		return;
 +	if (critical) {
-+		if (atomic_read(&hmbird_owner) == HMBIRD_OWNER_FP &&
-+		    !hmbird_get_dsq_id(p))
-+			hmbird_set_dsq_id(p, SCHED_PROP_DEADLINE_LEVEL1);
-+	} else if (hmbird_get_dsq_id(p) == SCHED_PROP_DEADLINE_LEVEL1) {
-+		hmbird_set_dsq_id(p, 0);
++		if (atomic_read(&hmbird_owner) == HMBIRD_OWNER_FP) {
++			if (!hmbird_get_dsq_id(p))
++				hmbird_set_dsq_id(p, SCHED_PROP_DEADLINE_LEVEL1);
++			if (!(get_top_task_prop(p) & PIPELINE_TASK_TOP_BIT))
++				set_top_task_prop(p, PIPELINE_TASK_TOP_BIT, 0);
++		}
++	} else {
++		if (hmbird_get_dsq_id(p) == SCHED_PROP_DEADLINE_LEVEL1)
++			hmbird_set_dsq_id(p, 0);
++		if (get_top_task_prop(p) & PIPELINE_TASK_TOP_BIT)
++			set_top_task_prop(p, 0, PIPELINE_TASK_TOP_BIT);
 +	}
 +}
 +

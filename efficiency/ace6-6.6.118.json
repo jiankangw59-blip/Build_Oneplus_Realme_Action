@@ -96,6 +96,18 @@
       "file": "patches/fs-open-consume-path-6.6.118.patch",
       "sha256": "535c9304020e44275e4e8241464ff0dc929f4919f88b11d7c7db335d7d837ac4",
       "source": "upstream backport: avoid spurious path_get/put cycle in do_open via vfs_open_consume"
+    },
+    {
+      "commit": "0b9c0aeba938",
+      "file": "patches/filemap-tighten-mmap-miss-6.6.118.patch",
+      "sha256": "a0c8ff70003041cd35bf2113464ca61c63e868cafd4bbe6991a41fc32bf8808c",
+      "source": "upstream backport: tighten mmap_miss hit accounting in filemap_map_pages while preserving Android vendor hooks"
+    },
+    {
+      "commit": "48f22f80938d",
+      "file": "patches/block-percpu-bio-cache-6.6.118.patch",
+      "sha256": "a936db5546892edd7be8e496f19eddd0092d87eb66a212366c3a0e3a86c24549",
+      "source": "upstream backport: enable per-cpu bio cache by default in task context"
     }
   ]
 }

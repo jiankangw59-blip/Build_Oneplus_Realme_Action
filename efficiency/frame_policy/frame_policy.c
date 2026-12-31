@@ -19,6 +19,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/pid_namespace.h>
 #include <linux/platform_device.h>
 #include <linux/perf_event.h>
 #include <linux/pm_qos.h>
@@ -168,6 +169,8 @@ static s64 fas_last_adjustment;
 static struct fp_fas_task_sample *fas_previous_tasks;
 static u32 fas_previous_count;
 static int render_cpu = -1;
+static pid_t pending_render_tid;
+static struct task_struct *render_task;
 static struct dev_pm_qos_request gpu_min, gpu_max;
 static struct device *gpu_device;
 static struct file *gpu_governor_file;
@@ -727,11 +730,13 @@ extern int hmbird_register_state_cb(void (*cb)(bool active));
 extern int hmbird_fp_acquire(void);
 extern void hmbird_fp_release(void);
 extern void hmbird_fp_update_fps(unsigned int fps);
+extern void hmbird_fp_tag_task(struct task_struct *p, bool critical);
 extern bool hmbird_fp_is_owned(void);
 #else
 static inline int hmbird_fp_acquire(void) { return -ENODEV; }
 static inline void hmbird_fp_release(void) {}
 static inline void hmbird_fp_update_fps(unsigned int fps) {}
+static inline void hmbird_fp_tag_task(struct task_struct *p, bool critical) {}
 static inline bool hmbird_fp_is_owned(void) { return false; }
 #endif
 static atomic_t hmbird_active = ATOMIC_INIT(0);
@@ -756,8 +761,41 @@ static void fp_hmbird_enter(void)
 	}
 }
 
+static void fp_hmbird_clear_render_task(void)
+{
+	if (!render_task)
+		return;
+	hmbird_fp_tag_task(render_task, false);
+	put_task_struct(render_task);
+	render_task = NULL;
+}
+
+static void fp_hmbird_sync_render_task(pid_t tid)
+{
+	struct task_struct *found = NULL;
+
+	if (!fp_hmbird_held || !tid || !target_mm)
+		return;
+	if (render_task && task_pid_nr(render_task) == tid)
+		return;
+	fp_hmbird_clear_render_task();
+	rcu_read_lock();
+	found = find_task_by_pid_ns(tid, &init_pid_ns);
+	if (found && READ_ONCE(found->mm) == target_mm &&
+	    !(READ_ONCE(found->flags) & (PF_KTHREAD | PF_EXITING)))
+		get_task_struct(found);
+	else
+		found = NULL;
+	rcu_read_unlock();
+	if (found) {
+		render_task = found;
+		hmbird_fp_tag_task(render_task, true);
+	}
+}
+
 static void fp_hmbird_leave(void)
 {
+	fp_hmbird_clear_render_task();
 	if (!fp_hmbird_held)
 		return;
 	fp_hmbird_held = false;
@@ -789,6 +827,7 @@ static void stop_game(void)
 	reset_frame_history();
 	fas_overflowed = false;
 	render_cpu = -1;
+	pending_render_tid = 0;
 	spin_unlock_irqrestore(&frame_lock, flags);
 	cancel_delayed_work(&expire_work);
 	if (game_trace) {
@@ -1112,6 +1151,7 @@ static __maybe_unused void record_game_frame_locked(u64 surface, u64 epoch, u64 
 	}
 	*rate_epoch_out = rate_generation;
 	render_cpu = raw_smp_processor_id();
+	pending_render_tid = task_pid_nr(current);
 	*use_fence_out = true;
 	last_frame_ns = now;
 	floor_level = streams[selected].control.level;
@@ -1389,6 +1429,7 @@ static int start_game(void)
 	memset(calls, 0, sizeof(calls));
 	reset_frame_history();
 	render_cpu = -1;
+	pending_render_tid = 0;
 	game_active = true;
 	spin_unlock_irqrestore(&frame_lock, flags);
 	if (configuration.flags & FP_CPU) {
@@ -2472,6 +2513,7 @@ static void apply_frame(struct work_struct *work)
 {
 	unsigned long flags;
 	unsigned int i, gpu_level, event_count = 0, real_count = 0;
+	pid_t rtid = 0;
 	u64 now, last, epoch, rate_epoch;
 	int error;
 	u32 actual_max = 0;
@@ -2499,6 +2541,7 @@ static void apply_frame(struct work_struct *work)
 		goto out;
 	}
 	gpu_level = gpu_control.level;
+	rtid = pending_render_tid;
 	warm = active_fps && streams[selected_stream].history.count >= FP_FAS_MIN_INTERVALS;
 	while (event_count < ARRAY_SIZE(fas_batch) && fp_fas_event_pop(&fas_events, &fas_batch[event_count])) {
 		if (!fas_batch[event_count].late)
@@ -2512,6 +2555,7 @@ static void apply_frame(struct work_struct *work)
 		reset_fas_feedback();
 		fas_last_rate_generation = rate_epoch;
 	}
+	fp_hmbird_sync_render_task(rtid);
 	if (!warm) {
 		/* Unknown or warming cadence owns no frequency votes. */
 		fp_hmbird_sync_fps(0);
@@ -3334,7 +3378,7 @@ static int format_policy_status(char *status, size_t capacity, const struct sab_
 		"fas_mode=%u\nfas_margin_base_mfps=%u\nfas_util_offset_mfps=%d\n"
 		"fas_util_limit_mfps=%u\n"
 		"fas_task_samples=%llu\nfas_task_sample_errors=%llu\nfas_task_rollbacks=%llu\n"
-		"fas_util_valid=%u\nfas_util_permille=%u\nfas_critical_mask=%016llx\nrender_cpu=%d\n"
+		"fas_util_valid=%u\nfas_util_permille=%u\nfas_critical_mask=%016llx\nrender_cpu=%d\nrender_tid=%d\n"
 		"gpu_samples=%llu\ngpu_unknown=%llu\ngpu_level=%u\ngpu_pending_ns=%llu\n"
 		"cpu0_floor_khz=%u\ncpu1_floor_khz=%u\ngpu_floor_khz=%u\n"
 		"cpu0_ceiling_khz=%u\ncpu1_ceiling_khz=%u\n"
@@ -3374,6 +3418,7 @@ static int format_policy_status(char *status, size_t capacity, const struct sab_
 		fas_util_limit_mfps,
 		fas_task_samples, fas_task_sample_errors, fas_task_rollbacks,
 		fas_util_valid, fas_util_permille, fas_critical_mask, renderer,
+		render_task ? task_pid_nr(render_task) : 0,
 		gpu_count, gpu_missing, gpu_level, gpu_average,
 		cpu_floors[0], cpu_floors[1], gpu_floor,
 		cpu_ceilings[0], cpu_ceilings[1], cpu_loads[0], cpu_loads[1], game_trace,
