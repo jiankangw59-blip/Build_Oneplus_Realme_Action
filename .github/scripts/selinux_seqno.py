@@ -202,6 +202,8 @@ static noinline void ksu_susfs_register_new_types(struct selinux_policy *old,
             if (!IS_ERR(snapshot)) {
                 /* ksu_dup_sepolicy copies the pointer; never retain the live table. */
                 snapshot->sidtab = NULL;
+                /* Preserve the pre-KSU loaded policy length rather than dup re-serialization size. */
+                snapshot->policydb.len = old_pol->policydb.len;
                 smp_store_release(&backup_sepolicy, snapshot);
             }
         }

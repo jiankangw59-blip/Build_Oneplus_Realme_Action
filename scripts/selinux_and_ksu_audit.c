@@ -35,6 +35,7 @@ struct selinux_status_t {
 
 static int g_pass = 0;
 static int g_fail = 0;
+static off_t g_root_policy_size = 0;
 
 static void record(int ok, const char *name, const char *detail) {
     if (ok) {
@@ -101,6 +102,28 @@ static int test_reboot_root(void) {
     snprintf(msg, sizeof(msg), "rc=%ld errno=%d", r2, errno);
     record(r2 == -1 && errno == EINVAL, "reboot_root_unknown_magic2_einval", msg);
     return (ok1 && r2 == -1 && errno == EINVAL) ? 0 : 1;
+}
+
+/* 1b. Verify root reading /sys/fs/selinux/policy keeps full native fstat/read size */
+static int test_policy_size_root(void) {
+    int fd = open("/sys/fs/selinux/policy", O_RDONLY);
+    struct stat st = {0};
+    ssize_t total = 0;
+    char buf[4096];
+    if (fd >= 0) {
+        if (fstat(fd, &st) == 0) {
+            ssize_t n;
+            while ((n = read(fd, buf, sizeof(buf))) > 0)
+                total += n;
+        }
+        close(fd);
+    }
+    g_root_policy_size = st.st_size;
+    int ok = (fd >= 0 && st.st_size > 0 && (off_t)total == st.st_size);
+    char msg[96];
+    snprintf(msg, sizeof(msg), "fstat=%lld read=%zd", (long long)st.st_size, total);
+    record(ok, "root_policy_open_fstat_read_parity", msg);
+    return ok ? 0 : 1;
 }
 
 /* 2. Verify unprivileged app/app_zygote/isolated_app NEVER gets a fd or rc==0. */
@@ -304,6 +327,19 @@ static int test_app_zygote_selinux(void) {
         ok &= pass;
     }
 
+    /* /sys/fs/selinux/policy stat() must not leak KSU-inflated live policy size */
+    {
+        struct stat pst = {0};
+        int sr = stat("/sys/fs/selinux/policy", &pst);
+        int pass = (sr == 0 && (pst.st_size == 0 ||
+                    (g_root_policy_size > 0 && pst.st_size < g_root_policy_size)));
+        char msg[96];
+        snprintf(msg, sizeof(msg), "stat_rc=%d user_size=%lld root_live=%lld",
+                 sr, (long long)pst.st_size, (long long)g_root_policy_size);
+        record(pass, "app_zygote_policy_stat_size_clean", msg);
+        ok &= pass;
+    }
+
     /* /sys/fs/selinux/access seqno=1 and system_server execmem hidden */
     fd = open("/sys/fs/selinux/access", O_RDWR);
     if (fd >= 0) {
@@ -382,6 +418,7 @@ int main(int argc, char **argv) {
 
     int rc = 0;
     rc |= test_reboot_root();
+    rc |= test_policy_size_root();
     rc |= run_in_child(app_uid, "u:r:app_zygote:s0:c512,c768", test_reboot_unpriv);
     rc |= run_in_child(app_uid, "u:r:untrusted_app:s0:c186,c257,c512,c768", test_reboot_unpriv);
     rc |= run_in_child(99000, "u:r:isolated_app:s0:c512,c768", test_reboot_unpriv);

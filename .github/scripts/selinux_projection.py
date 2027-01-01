@@ -30,6 +30,11 @@ noinline struct selinux_policy *security_user_query_policy(void)
 	return smp_load_acquire(&backup_sepolicy);
 }
 
+noinline size_t security_user_policy_len(struct selinux_policy *policy)
+{
+	return policy ? policy->policydb.len : 0;
+}
+
 static int security_project_context(struct selinux_policy *source_policy,
 				    struct selinux_policy *target_policy,
 				    struct context *source,
@@ -186,6 +191,7 @@ int security_context_str_to_sid_user(const char *scontext, u32 *sid, gfp_t gfp)
     header = header.replace(marker, marker + """
 #ifdef CONFIG_KSU_SUSFS
 struct selinux_policy *security_user_query_policy(void);
+size_t security_user_policy_len(struct selinux_policy *policy);
 #endif
 int security_context_to_sid_user(const char *scontext, u32 scontext_len,
 				 u32 *sid, gfp_t gfp);
@@ -236,6 +242,68 @@ int security_context_str_to_sid_user(const char *scontext, u32 *sid, gfp_t gfp);
 	filp->private_data = status;
 	return 0;
 }""")
+    # Keep root open/fstat/mmap on /sys/fs/selinux/policy native, while hiding
+    # KSU-driven i_size inflation from unprivileged stat() callers (uid >= 10000).
+    policy_getattr = """#ifdef CONFIG_KSU_SUSFS
+static bool sel_policy_native_opened;
+extern bool susfs_is_current_ksu_domain(void);
+
+static noinline int sel_getattr_policy(struct mnt_idmap *idmap,
+				       const struct path *path,
+				       struct kstat *stat, u32 request_mask,
+				       unsigned int query_flags)
+{
+	struct inode *inode = d_inode(path->dentry);
+	struct selinux_policy *snapshot;
+
+	generic_fillattr(idmap, request_mask, inode, stat);
+	snapshot = security_user_query_policy();
+	if (snapshot)
+		stat->size = READ_ONCE(sel_policy_native_opened) ?
+			security_user_policy_len(snapshot) : 0;
+	return 0;
+}
+
+static const struct inode_operations sel_policy_inode_ops = {
+	.getattr = sel_getattr_policy,
+};
+#endif
+
+"""
+    open_policy = function(fs, "sel_open_policy")
+    policy_read_marker = "\trc = security_read_policy(&plm->data, &plm->len);\n\tif (rc)\n\t\tgoto err;"
+    require(open_policy.count(policy_read_marker) == 1, "sel_open_policy read boundary changed")
+    open_policy_patched = open_policy.replace(
+        policy_read_marker,
+        policy_read_marker + """
+#ifdef CONFIG_KSU_SUSFS
+	if (!susfs_is_current_ksu_domain())
+		WRITE_ONCE(sel_policy_native_opened, true);
+#endif""",
+        1,
+    )
+    fs = fs.replace(open_policy, policy_getattr + open_policy_patched, 1)
+    fill_super = function(fs, "sel_fill_super")
+    fill_marker = "\tret = simple_fill_super(sb, SELINUX_MAGIC, selinux_files);\n\tif (ret)\n\t\tgoto err;"
+    require(fill_super.count(fill_marker) == 1, "sel_fill_super simple_fill_super call changed")
+    fill_super = fill_super.replace(
+        fill_marker,
+        fill_marker + """
+#ifdef CONFIG_KSU_SUSFS
+	{
+		struct qstr policy_name = QSTR_INIT("policy", 6);
+		struct dentry *policy_dentry = d_hash_and_lookup(sb->s_root, &policy_name);
+
+		if (!IS_ERR_OR_NULL(policy_dentry)) {
+			if (d_really_is_positive(policy_dentry))
+				d_inode(policy_dentry)->i_op = &sel_policy_inode_ops;
+			dput(policy_dentry);
+		}
+	}
+#endif""",
+        1,
+    )
+    fs = replace_function(fs, "sel_fill_super", fill_super)
     for declaration in (
         "static ssize_t handle_sel_write_access(struct file *file, char *buf, size_t size);",
         "extern bool ksu_selinux_snapshot_ready(void);",
@@ -365,9 +433,10 @@ def verify(kernel, report, objdump, function, object_code, function_code, requir
     require("snapshot->sidtab = NULL;" in capture and "policydb_load_isids(&snapshot" not in capture,
             "The snapshot owns or aliases a second SID table")
     require(capture.index("snapshot->sidtab = NULL;")
+            < capture.index("snapshot->policydb.len = old_pol->policydb.len;")
             < capture.index("smp_store_release(&backup_sepolicy, snapshot)")
             < capture.index("ksu_type(db, KERNEL_SU_DOMAIN"),
-            "Snapshot publication follows policy modification")
+            "Snapshot publication follows policy modification or misses original len")
     # Inspect compiled calls, not just source text or preprocessor output.
     fs_obj = object_code(objdump, kernel / "out/security/selinux/selinuxfs.o")
     hooks_obj = object_code(objdump, kernel / "out/security/selinux/hooks.o")
@@ -405,4 +474,28 @@ def verify(kernel, report, objdump, function, object_code, function_code, requir
                 < status.index("security_user_query_policy"),
             "Compiled status open bypasses native selinux_kernel_status_page/status_lock")
     (report / "sel_open_handle_status.disasm").write_text(status)
+    getattr_pre = function(fs, "sel_getattr_policy")
+    require("generic_fillattr(" in getattr_pre
+            and "security_user_query_policy()" in getattr_pre
+            and "security_user_policy_len(" in getattr_pre,
+            "Policy getattr lost snapshot size projection")
+    open_pol_pre = function(fs, "sel_open_policy")
+    require("susfs_is_current_ksu_domain()" in open_pol_pre
+            and "i_size_write(inode, plm->len)" in open_pol_pre,
+            "sel_open_policy lost native i_size update or KSU domain filter")
+    fill_pre = function(fs, "sel_fill_super")
+    require("&sel_policy_inode_ops" in fill_pre and "dput(policy_dentry)" in fill_pre,
+            "sel_fill_super did not wire sel_policy_inode_ops cleanly")
+    getattr_obj = function_code(fs_obj, "sel_getattr_policy")
+    require("generic_fillattr" in getattr_obj
+            and "security_user_query_policy" in getattr_obj
+            and "security_user_policy_len" in getattr_obj,
+            "Compiled sel_getattr_policy lost snapshot size projection")
+    open_pol_obj = function_code(fs_obj, "sel_open_policy")
+    require("susfs_is_current_ksu_domain" in open_pol_obj,
+            "Compiled sel_open_policy lost KSU domain check")
+    (report / "sel_getattr_policy.disasm").write_text(getattr_obj)
+    (report / "sel_open_policy.disasm").write_text(open_pol_obj)
+    (report / "security_user_policy_len.disasm").write_text(
+        function_code(ss_obj, "security_user_policy_len"))
     (report / "services-projection-full.disasm").write_text(ss_obj[1])
